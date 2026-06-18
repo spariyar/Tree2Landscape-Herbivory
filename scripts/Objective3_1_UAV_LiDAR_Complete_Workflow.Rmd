@@ -1,0 +1,1069 @@
+---
+title: "Objective 3: End-to-End UAV LiDAR Processing, Crown Extraction and Tree-Level Metrics"
+author: "Shiva Pariyar"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+# Overview
+
+This single R Markdown workflow combines the three processing stages required for Objective 3 upscaling:
+
+1. UAV LiDAR preprocessing, CHM generation, treetop detection, individual tree crown segmentation, and tree-level point-cloud clipping;
+2. crown base height (CBH) estimation, live crown extraction, and current-year foliage (CYF) candidate extraction;
+3. tree-level LiDAR metric extraction and export of the selected 30 metrics for modelling and prediction.
+
+All original paths, parameter values, output folders, metric names, and final CSV outputs are preserved.
+
+# 1. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+rm(list = ls(all.names = TRUE))
+gc()
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 6
+)
+
+required_pkgs <- c(
+  "dplyr", "entropy", "e1071", "future", "ForestTools", "lidR",
+  "openxlsx", "RCSF", "raster", "rlas", "rlang", "sf", "terra",
+  "rgl", "concaveman", "units", "moments", "readr", "tibble"
+)
+
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) install.packages(missing_pkgs)
+
+if (!requireNamespace("lidRmetrics", quietly = TRUE)) {
+  if (!requireNamespace("devtools", quietly = TRUE)) install.packages("devtools")
+  devtools::install_github("ptompalski/lidRmetrics")
+}
+
+suppressPackageStartupMessages({
+  invisible(lapply(c(required_pkgs, "lidRmetrics"), library, character.only = TRUE))
+})
+
+SEED <- 2026
+set.seed(SEED)
+```
+
+# 2. Project paths and preserved parameters
+
+```{r project-paths}
+base_dir   <- "Y:/Objective 3_Upscaling/data/30_13012025_Martin" # Change this base directory according to your interests
+raw_dir   <- file.path(base_dir, "00_RawData")
+dji_dir   <- file.path(base_dir, "01_DJITerra")
+lidr_dir   <- file.path(base_dir, "02_LidR")
+arcgis_dir <- file.path(base_dir, "03_ArcGIS")
+
+tree_ground_dir    <- file.path(base_dir, "04_Tree_Ground")
+tree_nonground_dir <- file.path(base_dir, "05_TreeNonGround")
+live_crown_dir     <- file.path(base_dir, "06_LiveCrownPointClouds")
+cyf_dir            <- file.path(base_dir, "07_CurrentYearFoliagePointClouds")
+metrics_dir        <- file.path(base_dir, "08_MetricsAndPrediction")
+
+# Create required folders if they do not already exist
+dirs_to_create <- c(
+  raw_dir,
+  dji_dir,
+  lidr_dir,
+  arcgis_dir,
+  tree_ground_dir,
+  tree_nonground_dir,
+  live_crown_dir,
+  cyf_dir,
+  metrics_dir
+)
+
+for (d in dirs_to_create) {
+  if (!dir.exists(d)) {
+    dir.create(d, recursive = TRUE)
+  }
+}
+
+```
+
+
+```{r project-parameters}
+LASfile <- file.path(base_dir, "01_DJITerra", "16_Lawson_BS.las") # Change LiDAR file of your interests
+example_tree_las <- file.path(tree_nonground_dir, "1_nonground.las")
+
+# LiDAR preprocessing and ITC segmentation values
+workers_n       <- 2L
+chunk_size_m    <- 250
+chunk_buffer_m  <- 10
+noise_ivf_res   <- 5
+noise_ivf_z     <- 6
+csf_threshold   <- 0.5
+csf_resolution  <- 0.1
+csf_rigidness   <- 2
+chm_res_m       <- 0.1
+chm_min_z       <- 0
+chm_max_z       <- 30
+vwf_min_height  <- 2
+mcws_min_height <- 2.0
+
+# CBH values
+cbh_params <- list(
+  bin_size = 0.10,
+  stem_slice_m = 1.40,
+  stem_quant = 0.95,
+  stem_margin = 0.15,
+  pct_of_max = 0.002,
+  min_nonstem_count = 5,
+  min_low_pts = 20
+)
+
+# Current-year foliage values
+cyf_params <- list(
+  top_frac = 0.25,
+  outer_quant = 0.95,
+  shell_thickness = 0.20,
+  shell_ref_m = 0.20,
+  slice_thickness = 0.30,
+  low_center_slice_m = 0.50,
+  min_center_pts = 30,
+  min_bin_pts = 10,
+  voxel_xy = 0.05,
+  min_pts = 40
+)
+
+# Metrics values
+vox_size   <- 0.10
+min_points <- 200
+box_sizes  <- c(0.05, 0.10, 0.20, 0.40, 0.80, 1.60)
+
+concavity_smooth <- 1.5
+length_smooth    <- 0.20
+concavity_tight  <- 3.0
+length_tight     <- 0.05
+z_trim_quantiles <- c(0.02, 0.98)
+
+gap_concavity        <- 2
+gap_length_threshold <- 0.10
+
+invisible(lapply(
+  c(lidr_dir, arcgis_dir, tree_ground_dir, tree_nonground_dir,
+    live_crown_dir, cyf_dir, metrics_dir),
+  dir.create, showWarnings = FALSE, recursive = TRUE
+))
+
+setwd(base_dir)
+if (!file.exists(LASfile)) warning("Raw LAS file not found: ", LASfile)
+```
+
+# 3. General helper functions
+
+```{r helper-general}
+process_las_tiles <- function(files, from_pattern, to_suffix, process_fun) {
+  if (length(files) == 0) stop("No matching LAS files found.")
+
+  for (file in files) {
+    las_i <- lidR::readLAS(file)
+    if (is.null(las_i) || lidR::is.empty(las_i)) {
+      warning("Skipped unreadable or empty LAS file: ", file)
+      next
+    }
+
+    out_las <- process_fun(las_i)
+    if (is.null(out_las) || lidR::is.empty(out_las)) {
+      warning("Skipped empty output after processing: ", file)
+      next
+    }
+
+    out_file <- file.path(dirname(file), sub(from_pattern, to_suffix, basename(file)))
+    lidR::writeLAS(out_las, out_file)
+  }
+}
+
+write_raster_safe <- function(x, filename, overwrite = TRUE) {
+  if (inherits(x, "Raster")) {
+    raster::writeRaster(x, filename = filename, overwrite = overwrite)
+  } else {
+    terra::writeRaster(x, filename = filename, overwrite = overwrite)
+  }
+}
+
+gaussian_kernel <- function(sigma, n) {
+  m <- matrix(ncol = n, nrow = n)
+  col <- rep(seq_len(n), n)
+  row <- rep(seq_len(n), each = n)
+  x <- col - ceiling(n / 2)
+  y <- row - ceiling(n / 2)
+  m[cbind(row, col)] <- 1 / (2 * pi * sigma^2) * exp(-(x^2 + y^2) / (2 * sigma^2))
+  m / sum(m)
+}
+
+read_las_df <- function(las_file) {
+  if (!file.exists(las_file)) return(NULL)
+  las <- lidR::readLAS(las_file)
+  if (is.null(las) || lidR::is.empty(las)) return(NULL)
+
+  df <- las@data
+  df <- df[is.finite(df$X) & is.finite(df$Y) & is.finite(df$Z), , drop = FALSE]
+  if (nrow(df) == 0) return(NULL)
+
+  list(las = las, df = df)
+}
+
+empty_las <- function(x) is.null(x) || lidR::is.empty(x)
+
+log_to_df <- function(x) {
+  if (length(x) == 0) return(data.frame())
+  all_names <- unique(unlist(lapply(x, names)))
+  out <- lapply(x, function(z) {
+    z[setdiff(all_names, names(z))] <- NA
+    as.data.frame(z[all_names], stringsAsFactors = FALSE)
+  })
+  do.call(rbind, out)
+}
+
+write_las_if_valid <- function(las, out_file) {
+  if (empty_las(las)) return(FALSE)
+  lidR::writeLAS(las, out_file)
+  TRUE
+}
+
+combine_las_files <- function(las_list, original_las, out_file) {
+  df_list <- lapply(las_list, function(x) if (empty_las(x)) NULL else x@data)
+  df_list <- Filter(Negate(is.null), df_list)
+  if (length(df_list) == 0) return(FALSE)
+
+  df_combined <- unique(do.call(rbind, df_list))
+  las_combined <- lidR::LAS(df_combined, header = lidR::header(original_las))
+  if (lidR::is.empty(las_combined)) return(FALSE)
+
+  lidR::writeLAS(las_combined, out_file)
+  TRUE
+}
+```
+
+# 4. LiDAR preprocessing and individual tree crown segmentation
+
+## 4.1 Inspect, clean, tile, denoise and classify ground
+
+```{r lidar-preprocessing}
+las <- lidR::readLAS(LASfile)
+if (is.null(las) || lidR::is.empty(las)) stop("Input LAS file is empty or could not be read.")
+
+las@header
+head(las@data)
+lidR::las_check(las)
+
+las <- lidR::filter_duplicates(las)
+lidR::las_check(las)
+
+ctg <- lidR::readLAScatalog(LASfile)
+plot(ctg)
+
+future::plan(future::multisession, workers = workers_n)
+lidR::opt_chunk_buffer(ctg) <- chunk_buffer_m
+lidR::opt_chunk_size(ctg)   <- chunk_size_m
+lidR::opt_filter(ctg)       <- ""
+lidR::opt_output_files(ctg) <- file.path(lidr_dir, "{XLEFT}_{YBOTTOM}_tiled")
+
+tiled <- lidR::catalog_retile(ctg)
+plot(tiled, chunk = TRUE, main = "Tiled Catalog")
+
+lidR::opt_output_files(tiled) <- file.path(lidr_dir, "{XLEFT}_{YBOTTOM}_classifynoise")
+classified_noise <- lidR::classify_noise(tiled, lidR::ivf(noise_ivf_res, noise_ivf_z))
+plot(classified_noise, chunk = TRUE, main = "Classified Noise")
+
+classifiednoise_tiles <- list.files(lidr_dir, pattern = "_classifynoise\\.las$", full.names = TRUE)
+process_las_tiles(
+  classifiednoise_tiles,
+  "_classifynoise\\.las$",
+  "_noisefiltered.las",
+  function(x) lidR::filter_poi(x, !(Classification %in% c(7, 18)))
+)
+
+filtered_las_files <- list.files(lidr_dir, pattern = "_noisefiltered\\.las$", full.names = TRUE)
+process_las_tiles(
+  filtered_las_files,
+  "_noisefiltered\\.las$",
+  "_ground.las",
+  function(x) lidR::classify_ground(
+    x,
+    lidR::csf(
+      class_threshold = csf_threshold,
+      cloth_resolution = csf_resolution,
+      rigidness = csf_rigidness
+    )
+  )
+)
+
+classified_ground_files <- list.files(lidr_dir, pattern = "_ground\\.las$", full.names = TRUE)
+process_las_tiles(
+  classified_ground_files,
+  "_ground\\.las$",
+  "_nonground.las",
+  function(x) lidR::filter_poi(x, Classification != 2)
+)
+
+rm(ctg, tiled, classified_noise, las)
+gc()
+```
+
+## 4.2 Height normalization and CHM generation
+
+```{r height-normalisation-chm}
+ground_files <- list.files(lidr_dir, pattern = "_ground\\.las$", full.names = TRUE)
+process_las_tiles(
+  ground_files,
+  "_ground\\.las$",
+  "_norm.las",
+  function(x) lidR::normalize_height(x, lidR::tin())
+)
+
+normalized_files <- list.files(lidr_dir, pattern = "_norm\\.las$", full.names = TRUE)
+if (length(normalized_files) == 0) stop("No normalized LAS files found.")
+
+for (file in normalized_files) {
+  las_i <- lidR::readLAS(file)
+  if (is.null(las_i) || lidR::is.empty(las_i)) {
+    warning("Skipped unreadable or empty normalized LAS file: ", file)
+    next
+  }
+
+  chm_i <- lidR::rasterize_canopy(
+    las_i,
+    res = chm_res_m,
+    algorithm = lidR::p2r(na.fill = lidR::knnidw())
+  )
+
+  chm_file <- file.path(dirname(file), sub("_norm\\.las$", "_chm.tif", basename(file)))
+  write_raster_safe(chm_i, chm_file, overwrite = TRUE)
+}
+
+chm_tiles <- list.files(lidr_dir, pattern = "_chm\\.tif$", full.names = TRUE)
+if (length(chm_tiles) == 0) stop("No CHM tiles found.")
+
+chm_mosaic <- terra::vrt(chm_tiles, overwrite = TRUE)
+chm_mosaic <- terra::clamp(chm_mosaic, chm_min_z, chm_max_z, values = TRUE)
+names(chm_mosaic) <- "Z"
+
+chm_filled <- terra::focal(chm_mosaic, w = 3, fun = "mean", na.policy = "only", na.rm = TRUE)
+names(chm_filled) <- "Z"
+
+chm_smooth <- terra::focal(chm_filled, w = gaussian_kernel(sigma = 1, n = 5))
+names(chm_smooth) <- "Z"
+
+plot(chm_mosaic, col = lidR::height.colors(50), main = "Mosaicked CHM")
+plot(chm_filled, col = lidR::height.colors(50), main = "Filled CHM")
+plot(chm_smooth, col = lidR::height.colors(50), main = "Smoothed CHM")
+
+terra::writeRaster(chm_mosaic, file.path(lidr_dir, "chm_mosaic.tif"), overwrite = TRUE)
+terra::writeRaster(chm_smooth, file.path(lidr_dir, "chm_smooth.tif"), overwrite = TRUE)
+```
+
+## 4.3 Treetop detection, crown segmentation and tree-level clipping
+
+```{r itc-segmentation-clipping}
+CHM_input <- raster::raster(file.path(lidr_dir, "chm_smooth.tif"))
+plot(CHM_input, xlab = "", ylab = "", xaxt = "n", yaxt = "n", main = "CHM")
+raster::writeRaster(CHM_input, filename = file.path(base_dir, "CHM_input.tif"), overwrite = TRUE)
+
+lin <- function(x) 0.05 * x + 0.6
+
+treetops_0506FT <- ForestTools::vwf(
+  CHM = CHM_input,
+  winFun = lin,
+  minHeight = vwf_min_height
+)
+
+treetops_0506FT_sf <- sf::st_as_sf(treetops_0506FT)
+print(treetops_0506FT_sf)
+summary(treetops_0506FT_sf)
+
+if ("height" %in% names(treetops_0506FT_sf)) {
+  cat("Mean treetop height:", mean(treetops_0506FT_sf$height, na.rm = TRUE), "\n")
+}
+
+plot(CHM_input, main = "CHM + Treetops: ForestTools VWF")
+plot(sf::st_geometry(treetops_0506FT_sf), add = TRUE, col = "blue", pch = 20, cex = 0.5)
+
+sf::st_write(
+  treetops_0506FT_sf,
+  file.path(arcgis_dir, "treetops_0506FT.shp"),
+  driver = "ESRI Shapefile",
+  delete_layer = TRUE
+)
+
+crowns_FT <- ForestTools::mcws(treetops = treetops_0506FT, CHM = CHM_input, minHeight = mcws_min_height)
+plot(
+  crowns_FT,
+  col = sample(rainbow(50), length(unique(crowns_FT[])), replace = TRUE),
+  legend = TRUE,
+  xlab = "", ylab = "", xaxt = "n", yaxt = "n",
+  main = "Segmented Tree Crowns"
+)
+
+crownsPoly_FT <- ForestTools::mcws(
+  treetops = treetops_0506FT,
+  CHM = CHM_input,
+  format = "polygons",
+  minHeight = mcws_min_height
+) |>
+  sf::st_as_sf()
+
+plot(CHM_input, xlab = "", ylab = "", xaxt = "n", yaxt = "n", main = "CHM + Crown Polygons")
+plot(sf::st_geometry(crownsPoly_FT), border = "blue", lwd = 0.5, add = TRUE)
+
+sf::st_write(
+  crownsPoly_FT,
+  file.path(arcgis_dir, "crownsPoly_FT.shp"),
+  driver = "ESRI Shapefile",
+  delete_layer = TRUE
+)
+
+norm_files <- list.files(lidr_dir, pattern = "_norm\\.las$", full.names = TRUE)
+if (length(norm_files) == 0) stop("No normalized LAS files found for tree-level clipping.")
+
+ctg_norm <- lidR::readLAScatalog(norm_files)
+plot(ctg_norm)
+lidR::las_check(ctg_norm)
+lidR::opt_filter(ctg_norm) <- "-drop_withheld -drop_z_below 0"
+
+shp <- sf::st_read(file.path(arcgis_dir, "crownsPoly_FT.shp"))
+shp <- sf::st_zm(shp)
+plot(shp)
+
+clip_tree_las <- function(ctg, polygons, out_dir, suffix, filter_string, remove_negative_z = FALSE) {
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+  lidR::opt_filter(ctg) <- filter_string
+
+  for (i in seq_len(nrow(polygons))) {
+    tree_polygon <- sf::st_geometry(polygons[i, ])
+    tree_las <- lidR::clip_roi(ctg, tree_polygon)
+    if (is.null(tree_las) || lidR::is.empty(tree_las) || lidR::npoints(tree_las) == 0) next
+
+    if (remove_negative_z) {
+      tree_las <- lidR::filter_poi(tree_las, Z >= 0)
+      if (is.null(tree_las) || lidR::is.empty(tree_las) || lidR::npoints(tree_las) == 0) next
+    }
+
+    tree_name <- polygons$treeID[i]
+    out_file <- file.path(out_dir, paste0(tree_name, suffix, ".las"))
+    lidR::writeLAS(tree_las, out_file)
+  }
+}
+
+clip_tree_las(ctg_norm, shp, tree_nonground_dir, "_nonground", "-drop_withheld -drop_class 2", TRUE)
+clip_tree_las(ctg_norm, shp, tree_ground_dir, "_ground", "-drop_withheld -drop_z_below 0")
+```
+
+```{r example-tree-visualisation}
+if (file.exists(example_tree_las)) {
+  las_example <- lidR::readLAS(example_tree_las)
+  print(las_example)
+  plot(las_example, color = "Z", axis = TRUE, legend = TRUE)
+} else {
+  warning("Example tree LAS file not found: ", example_tree_las)
+}
+```
+
+# 5. CBH, live crown and current-year foliage extraction
+
+## 5.1 Crown base height estimation
+
+```{r cbh-functions}
+estimate_cbh_with_stem <- function(las_file,
+                                   bin_size = cbh_params$bin_size,
+                                   stem_slice_m = cbh_params$stem_slice_m,
+                                   stem_quant = cbh_params$stem_quant,
+                                   stem_margin = cbh_params$stem_margin,
+                                   pct_of_max = cbh_params$pct_of_max,
+                                   min_nonstem_count = cbh_params$min_nonstem_count,
+                                   min_low_pts = cbh_params$min_low_pts,
+                                   return_diag = FALSE) {
+
+  obj <- read_las_df(las_file)
+  if (is.null(obj)) return(NULL)
+
+  df <- obj$df
+  X <- df$X; Y <- df$Y; Z <- df$Z
+  zmin <- min(Z); zmax <- max(Z)
+  if (!is.finite(zmin) || !is.finite(zmax) || zmin >= zmax) return(NULL)
+
+  low <- Z <= (zmin + stem_slice_m)
+  if (sum(low) < min_low_pts) return(NULL)
+
+  cx <- median(X[low])
+  cy <- median(Y[low])
+  r_low <- sqrt((X[low] - cx)^2 + (Y[low] - cy)^2)
+  r_stem <- as.numeric(quantile(r_low, probs = stem_quant, na.rm = TRUE, names = FALSE))
+  r_stem <- max(0.03, min(0.25, r_stem))
+  trunk_limit <- r_stem + stem_margin
+
+  edges <- seq(zmin, zmax + bin_size, by = bin_size)
+  nbins <- length(edges) - 1
+  if (nbins < 5) return(NULL)
+
+  bin_id <- findInterval(Z, edges, rightmost.closed = TRUE, all.inside = TRUE)
+  r_all <- sqrt((X - cx)^2 + (Y - cy)^2)
+  nonstem <- r_all > trunk_limit
+
+  nonstem_counts <- tabulate(bin_id[nonstem], nbins = nbins)
+  med_r_by_bin <- tapply(r_all, bin_id, median, na.rm = TRUE)
+  med_r_by_bin <- as.numeric(med_r_by_bin[as.character(seq_len(nbins))])
+
+  diffs <- c(NA_real_, diff(nonstem_counts))
+  max_nonstem <- max(nonstem_counts, na.rm = TRUE)
+  if (!is.finite(max_nonstem) || max_nonstem <= 0) return(NULL)
+
+  threshold <- pct_of_max * max_nonstem
+  cand <- which(diffs > threshold & nonstem_counts >= min_nonstem_count & med_r_by_bin > trunk_limit)
+  if (length(cand) == 0) return(NULL)
+
+  cbh <- edges[cand[1]]
+  if (!is.finite(cbh)) return(NULL)
+
+  res <- list(cbh = cbh, cx = cx, cy = cy, r_stem = r_stem,
+              trunk_limit = trunk_limit, zmin = zmin, zmax = zmax)
+
+  if (return_diag) {
+    res$diag <- data.frame(
+      z_mid = edges[-length(edges)] + bin_size / 2,
+      nonstem_counts = nonstem_counts,
+      diffs = diffs,
+      med_r = med_r_by_bin
+    )
+    res$params <- cbh_params
+  }
+
+  res
+}
+```
+
+```{r cbh-diagnostic}
+cbh_example <- estimate_cbh_with_stem(example_tree_las, return_diag = TRUE)
+
+if (is.null(cbh_example)) {
+  cat("CBH could not be estimated for:", example_tree_las, "\n")
+} else {
+  cat("Estimated CBH:", round(cbh_example$cbh, 3), "m\n")
+  cat("Stem radius:", round(cbh_example$r_stem, 3), "m\n")
+  cat("Stem centre:", round(cbh_example$cx, 3), ",", round(cbh_example$cy, 3), "\n")
+
+  par(mfrow = c(2, 1), mar = c(4, 4, 2, 1))
+  plot(cbh_example$diag$z_mid, cbh_example$diag$nonstem_counts, type = "h",
+       xlab = "Height (m)", ylab = "Non-stem point count",
+       main = "CBH diagnostic: non-stem point counts by height")
+  abline(v = cbh_example$cbh, lwd = 2)
+  abline(h = cbh_example$params$min_nonstem_count, lty = 2)
+
+  plot(cbh_example$diag$z_mid, cbh_example$diag$med_r, type = "l",
+       xlab = "Height (m)", ylab = "Median radius from stem centre (m)",
+       main = "Median radius by height")
+  abline(h = cbh_example$trunk_limit, lty = 2)
+  abline(v = cbh_example$cbh, lwd = 2)
+}
+```
+
+```{r optional-cbh-3d, eval=FALSE}
+plot_tree_trunk_cbh_3d <- function(las_file, max_points = 150000) {
+  res <- estimate_cbh_with_stem(las_file)
+  if (is.null(res)) stop("CBH could not be estimated. Try adjusting CBH parameters.")
+
+  obj <- read_las_df(las_file)
+  if (is.null(obj)) stop("LAS file is empty or invalid.")
+
+  las <- obj$las
+  if (lidR::npoints(las) > max_points) {
+    set.seed(SEED)
+    las <- lidR::decimate_points(las, lidR::random(max_points))
+  }
+
+  df <- las@data
+  r <- sqrt((df$X - res$cx)^2 + (df$Y - res$cy)^2)
+  is_trunk <- r <= res$trunk_limit
+  is_above_cbh <- df$Z >= res$cbh
+
+  col <- rep("grey80", nrow(df))
+  col[!is_trunk & is_above_cbh] <- "forestgreen"
+  col[is_trunk] <- "sienna3"
+
+  rgl::open3d(); rgl::bg3d("white")
+  rgl::points3d(df$X, df$Y, df$Z, col = col, size = 2)
+  rgl::lines3d(rep(res$cx, 2), rep(res$cy, 2), c(res$zmin, res$zmax), col = "black", lwd = 4)
+
+  theta <- seq(0, 2 * pi, length.out = 240)
+  ring_r <- max(0.5, res$trunk_limit * 4)
+  rgl::lines3d(res$cx + ring_r * cos(theta), res$cy + ring_r * sin(theta),
+               rep(res$cbh, length(theta)), col = "red", lwd = 6)
+  invisible(res)
+}
+
+res_3d <- plot_tree_trunk_cbh_3d(example_tree_las)
+```
+
+## 5.2 Batch live crown and CYF extraction
+
+```{r live-crown-cyf-functions}
+clip_live_crown <- function(las_file, out_dir) {
+  res <- estimate_cbh_with_stem(las_file)
+  if (is.null(res)) return(list(status = "cbh_failed", file = las_file, cbh = NA_real_))
+
+  obj <- read_las_df(las_file)
+  if (is.null(obj)) return(list(status = "empty_las", file = las_file, cbh = res$cbh))
+
+  las_lc <- lidR::filter_poi(obj$las, Z >= res$cbh)
+  if (lidR::is.empty(las_lc)) return(list(status = "no_points_above_cbh", file = las_file, cbh = res$cbh))
+
+  base <- tools::file_path_sans_ext(basename(las_file))
+  out_file <- file.path(out_dir, paste0(base, "_LC.las"))
+  lidR::writeLAS(las_lc, out_file)
+
+  list(status = "ok", file = las_file, base = base, cbh = res$cbh,
+       n_points = lidR::npoints(las_lc), out_file = out_file)
+}
+
+mean_radius_pca <- function(df_xy,
+                            voxel_xy = cyf_params$voxel_xy,
+                            min_pts = cyf_params$min_pts) {
+  df_xy <- df_xy[is.finite(df_xy$X) & is.finite(df_xy$Y), , drop = FALSE]
+  if (nrow(df_xy) < min_pts) return(NA_real_)
+
+  if (!is.null(voxel_xy)) {
+    df_xy$vx <- floor(df_xy$X / voxel_xy)
+    df_xy$vy <- floor(df_xy$Y / voxel_xy)
+    df_xy <- df_xy[!duplicated(df_xy[, c("vx", "vy")]), c("X", "Y"), drop = FALSE]
+    if (nrow(df_xy) < min_pts) return(NA_real_)
+  }
+
+  xy <- scale(as.matrix(df_xy[, c("X", "Y")]), center = TRUE, scale = FALSE)
+  pca <- prcomp(xy)
+  scores <- xy %*% pca$rotation
+  width_1 <- max(scores[, 1]) - min(scores[, 1])
+  width_2 <- max(scores[, 2]) - min(scores[, 2])
+  mean_radius <- ((width_1 + width_2) / 2) / 2
+
+  if (!is.finite(mean_radius) || mean_radius <= 0) return(NA_real_)
+  mean_radius
+}
+
+extract_cyf_percentile <- function(in_file,
+                                   out_dir,
+                                   top_frac = cyf_params$top_frac,
+                                   outer_quant = cyf_params$outer_quant,
+                                   shell_ref_m = cyf_params$shell_ref_m,
+                                   slice_thickness = cyf_params$slice_thickness,
+                                   min_bin_pts = cyf_params$min_bin_pts) {
+  obj <- read_las_df(in_file)
+  if (is.null(obj)) return(list(status = "empty_or_invalid", file = in_file))
+
+  las <- obj$las
+  df <- obj$df
+  if (nrow(df) < cyf_params$min_pts) return(list(status = "too_few_points", file = in_file, n_all = nrow(df)))
+
+  mean_radius <- mean_radius_pca(df[, c("X", "Y")])
+  if (!is.finite(mean_radius)) return(list(status = "pca_radius_failed", file = in_file))
+
+  shell_frac <- shell_ref_m / mean_radius
+  cx <- median(df$X); cy <- median(df$Y)
+  zmin <- min(df$Z); zmax <- max(df$Z)
+  crown_h <- zmax - zmin
+  if (!is.finite(crown_h) || crown_h <= 0) return(list(status = "bad_height_range", file = in_file))
+
+  z_top_cut <- zmax - top_frac * crown_h
+  las_top <- lidR::filter_poi(las, Z >= z_top_cut)
+  las_rem <- lidR::filter_poi(las, Z < z_top_cut)
+
+  base <- tools::file_path_sans_ext(basename(in_file))
+  out_top <- file.path(out_dir, paste0(base, "_CY_TOP.las"))
+  out_outer <- file.path(out_dir, paste0(base, "_CY_OUTER_LOWER.las"))
+  out_combined <- file.path(out_dir, paste0(base, "_CY_TOP_PLUS_OUTER_LOWER.las"))
+
+  las_outer <- NULL
+  if (!lidR::is.empty(las_rem)) {
+    df_rem <- las_rem@data
+    r_rem <- sqrt((df_rem$X - cx)^2 + (df_rem$Y - cy)^2)
+    z_rem_top <- max(df_rem$Z)
+    bin_id <- floor((z_rem_top - df_rem$Z) / slice_thickness) + 1
+    keep_outer <- rep(FALSE, nrow(df_rem))
+
+    for (b in sort(unique(bin_id))) {
+      idx <- which(bin_id == b)
+      if (length(idx) < min_bin_pts) next
+      r_outer <- as.numeric(quantile(r_rem[idx], outer_quant, na.rm = TRUE, names = FALSE))
+      shell <- r_outer * shell_frac
+      if (is.finite(shell)) keep_outer[idx] <- r_rem[idx] >= (r_outer - shell)
+    }
+    las_outer <- lidR::filter_poi(las_rem, keep_outer)
+  }
+
+  combined_saved <- combine_las_files(list(las_top, las_outer), las, out_combined)
+
+  list(
+    status = ifelse(combined_saved, "ok", "no_cyf_points"),
+    file = in_file, base = base, crown_h = crown_h, mean_radius = mean_radius,
+    shell_frac = shell_frac, z_top_cut = z_top_cut, n_all = nrow(df),
+    n_top = ifelse(lidR::is.empty(las_top), 0, lidR::npoints(las_top)),
+    n_outer_lower = ifelse(is.null(las_outer) || lidR::is.empty(las_outer), 0, lidR::npoints(las_outer)),
+    combined_saved = combined_saved,
+    out_combined = ifelse(combined_saved, out_combined, NA_character_)
+  )
+}
+```
+
+```{r run-live-crown-cyf-batch}
+tree_files <- list.files(tree_nonground_dir, pattern = "\\.las$", full.names = TRUE)
+if (length(tree_files) == 0) stop("No .las files found in: ", tree_nonground_dir)
+
+lc_log <- lapply(tree_files, function(f) {
+  tryCatch(clip_live_crown(f, live_crown_dir),
+           error = function(e) list(status = "error", file = f, message = conditionMessage(e)))
+})
+
+lc_log_df <- log_to_df(lc_log)
+lc_log_csv <- file.path(live_crown_dir, "live_crown_extraction_log.csv")
+write.csv(lc_log_df, lc_log_csv, row.names = FALSE)
+
+lc_files <- list.files(live_crown_dir, pattern = "_LC\\.las$", full.names = TRUE)
+if (length(lc_files) == 0) stop("No live crown .las files found in: ", live_crown_dir)
+
+cyf_pct_log <- lapply(lc_files, function(f) {
+  tryCatch(extract_cyf_percentile(f, cyf_dir),
+           error = function(e) list(status = "error", file = f, message = conditionMessage(e)))
+})
+
+cyf_pct_log_df <- log_to_df(cyf_pct_log)
+cyf_pct_log_csv <- file.path(cyf_dir, "CYF_percentile_extraction_log.csv")
+write.csv(cyf_pct_log_df, cyf_pct_log_csv, row.names = FALSE)
+
+summary_table <- data.frame(
+  Step = c("Live crown extraction", "CYF crown-size-scaled shell"),
+  Input_files = c(length(tree_files), length(lc_files)),
+  Successful = c(sum(lc_log_df$status == "ok", na.rm = TRUE),
+                 sum(cyf_pct_log_df$status == "ok", na.rm = TRUE)),
+  Failed_or_skipped = c(sum(lc_log_df$status != "ok", na.rm = TRUE),
+                        sum(cyf_pct_log_df$status != "ok", na.rm = TRUE))
+)
+summary_table
+```
+
+# 6. Tree-level LiDAR metric extraction
+
+## 6.1 Metric helper functions
+
+```{r metrics-helper-functions}
+file_pattern <- "_nonground_LC_CY_TOP_PLUS_OUTER_LOWER\\.las$"
+las_files <- list.files(cyf_dir, pattern = file_pattern, full.names = TRUE)
+if (length(las_files) == 0) stop("No CYF LAS files found. Check cyf_dir and file_pattern.")
+
+get_tree_id <- function(file) as.numeric(sub("_nonground.*$", "", basename(file)))
+
+safe_divide <- function(num, den) {
+  ifelse(is.finite(num) & is.finite(den) & den != 0, num / den, NA_real_)
+}
+
+read_valid_las <- function(file) {
+  las <- lidR::readLAS(file)
+  if (is.null(las) || lidR::is.empty(las)) return(NULL)
+  las
+}
+
+run_batch <- function(files, metric_fun, label) {
+  rows <- lapply(seq_along(files), function(k) {
+    file <- files[k]
+    tree_id <- get_tree_id(file)
+    cat(sprintf("[%d/%d] %s | TreeID %s\n", k, length(files), label, tree_id))
+
+    tryCatch({
+      las <- read_valid_las(file)
+      if (is.null(las)) return(NULL)
+      metrics <- metric_fun(las, file)
+      if (is.null(metrics)) return(NULL)
+
+      dplyr::bind_cols(
+        data.frame(TreeID = tree_id, FileName = basename(file), N_Points = nrow(las@data)),
+        as.data.frame(metrics)
+      )
+    }, error = function(e) {
+      warning("Skipped TreeID ", tree_id, " in ", label, ": ", e$message)
+      NULL
+    })
+  })
+
+  out <- dplyr::bind_rows(rows)
+  if ("TreeID" %in% names(out)) out <- dplyr::arrange(out, TreeID)
+  out
+}
+
+save_metric <- function(df, filename) {
+  readr::write_csv(df, file.path(metrics_dir, filename))
+  cat("Saved:", file.path(metrics_dir, filename), "\n")
+}
+```
+
+## 6.2 Standard, intensity and fractal metrics
+
+```{r standard-intensity-fractal-metrics}
+calc_standard <- function(las, file) {
+  lidR::cloud_metrics(
+    las,
+    ~lidRmetrics::metrics_set3(
+      X, Y, Z,
+      i = Intensity,
+      ReturnNumber = ReturnNumber,
+      NumberOfReturns = NumberOfReturns,
+      vox_size = vox_size
+    )
+  )
+}
+
+standard_df <- run_batch(las_files, calc_standard, "standard metrics")
+save_metric(standard_df, "1_standard_metrics.csv")
+
+intensity_metrics <- function(i, rn) {
+  i <- as.numeric(i); rn <- as.numeric(rn)
+  ok <- is.finite(i)
+  if (!any(ok)) return(NULL)
+  i <- i[ok]; rn <- rn[ok]
+
+  probs <- c(0.01, seq(0.05, 0.95, 0.05), 0.99)
+  q_lab <- c(1, seq(5, 95, 5), 99)
+  qs <- quantile(i, probs = probs, na.rm = TRUE)
+  iq <- setNames(as.list(as.numeric(qs)), paste0("iq", q_lab))
+
+  mean_i <- mean(i, na.rm = TRUE)
+  mean_first <- mean(i[rn == 1], na.rm = TRUE)
+  mean_last <- mean(i[rn > 1], na.rm = TRUE)
+
+  c(
+    list(
+      imax = max(i, na.rm = TRUE),
+      imin = min(i, na.rm = TRUE),
+      imean = mean_i,
+      imedian = median(i, na.rm = TRUE),
+      isd = sd(i, na.rm = TRUE),
+      icv = safe_divide(sd(i, na.rm = TRUE), mean_i),
+      irange = max(i, na.rm = TRUE) - min(i, na.rm = TRUE),
+      iskew = moments::skewness(i, na.rm = TRUE),
+      ikurt = moments::kurtosis(i, na.rm = TRUE),
+      iiqr = qs["75%"] - qs["25%"]
+    ),
+    iq,
+    list(
+      imean_first = mean_first,
+      imean_last = mean_last,
+      iratio_fl = safe_divide(mean_first, mean_last),
+      iabove_mean_pct = sum(i > mean_i, na.rm = TRUE) / length(i) * 100,
+      iabove_p75_pct = sum(i > qs["75%"], na.rm = TRUE) / length(i) * 100
+    )
+  )
+}
+
+calc_intensity <- function(las, file) lidR::cloud_metrics(las, ~intensity_metrics(Intensity, ReturnNumber))
+intensity_df <- run_batch(las_files, calc_intensity, "intensity metrics")
+save_metric(intensity_df, "2_intensity_metrics.csv")
+
+box_count_fd <- function(X, Y, Z, box_sizes_use) {
+  ok <- is.finite(X) & is.finite(Y) & is.finite(Z)
+  X <- X[ok]; Y <- Y[ok]; Z <- Z[ok]
+  if (length(X) < 10) return(list(FD = NA_real_, FD_R2 = NA_real_, FD_intercept = NA_real_))
+
+  X <- X - min(X); Y <- Y - min(Y); Z <- Z - min(Z)
+  counts <- sapply(box_sizes_use, function(r) {
+    length(unique(paste(floor(X / r), floor(Y / r), floor(Z / r), sep = "_")))
+  })
+
+  valid <- counts > 1 & counts < length(X)
+  if (sum(valid) < 3) return(list(FD = NA_real_, FD_R2 = NA_real_, FD_intercept = NA_real_))
+
+  fit <- lm(log(counts[valid]) ~ log(1 / box_sizes_use[valid]))
+  list(FD = unname(coef(fit)[2]), FD_R2 = summary(fit)$r.squared, FD_intercept = unname(coef(fit)[1]))
+}
+
+calc_fractal <- function(las, file) box_count_fd(las@data$X, las@data$Y, las@data$Z, box_sizes)
+fractal_df <- run_batch(las_files, calc_fractal, "fractal dimension")
+save_metric(fractal_df, "3_fractal_dimension.csv")
+```
+
+## 6.3 Crown perforation and gap fraction
+
+```{r crown-perforation}
+# File pattern (leading number changes; suffix is constant)
+file_pattern <- "_nonground_LC_CY_TOP_PLUS_OUTER_LOWER\\.las$"
+
+# List all matching files
+las_files <- list.files(cyf_dir, pattern = file_pattern, full.names = TRUE)
+cat("Found", length(las_files), "LAS files\n")
+
+# Helper: extract TreeID (leading number) from filename
+get_tree_id <- function(f) as.numeric(sub("_nonground.*$", "", basename(f)))
+# Common parameters
+vox_size   <- 0.10   # 10 cm voxel/grid resolution (consistent across all metrics)
+min_points <- 200    # minimum points per tree
+
+calc_perforation <- function(las_file) {
+  las <- readLAS(las_file)
+  if (is.null(las) || is.empty(las)) return(NULL)
+  
+  df <- data.frame(X = las@data$X, Y = las@data$Y, Z = las@data$Z)
+  df <- df[complete.cases(df), ]
+  if (nrow(df) < min_points) return(NULL)
+  
+  # Z-trim outliers
+  zlo <- quantile(df$Z, z_trim_quantiles[1]); zhi <- quantile(df$Z, z_trim_quantiles[2])
+  df  <- df[df$Z >= zlo & df$Z <= zhi, ]
+  if (nrow(df) < min_points) return(NULL)
+  
+  # XY voxel thinning for stable perimeter
+  df$vx <- floor(df$X / vox_size); df$vy <- floor(df$Y / vox_size)
+  df    <- df[!duplicated(df[, c("vx","vy")]), c("X","Y")]
+  if (nrow(df) < min_points) return(NULL)
+  
+  pts <- st_as_sf(df, coords = c("X","Y"), crs = NA)
+  
+  hull_s <- tryCatch(concaveman(pts, concavity_smooth, length_smooth), error = function(e) NULL)
+  hull_t <- tryCatch(concaveman(pts, concavity_tight,  length_tight),  error = function(e) NULL)
+  if (is.null(hull_s) || is.null(hull_t)) return(NULL)
+  
+  hull_s <- st_make_valid(hull_s); hull_t <- st_make_valid(hull_t)
+  
+  Pa_s <- as.numeric(set_units(st_area(hull_s), "m^2"))
+  Pa_t <- as.numeric(set_units(st_area(hull_t), "m^2"))
+  Pl_s <- as.numeric(set_units(st_length(st_cast(st_boundary(hull_s), "LINESTRING")), "m"))
+  Pl_t <- as.numeric(set_units(st_length(st_cast(st_boundary(hull_t), "LINESTRING")), "m"))
+  
+  if (!all(is.finite(c(Pa_s, Pa_t, Pl_s, Pl_t))) || any(c(Pa_s, Pa_t, Pl_s, Pl_t) <= 0)) return(NULL)
+  
+  data.frame(
+    Pa_smooth_m2 = Pa_s, Pa_tight_m2 = Pa_t,
+    Pl_smooth_m  = Pl_s, Pl_tight_m  = Pl_t,
+    CrownPerforation = ((Pl_t / Pa_s) / Pl_s) * 100,
+    Perimeter_Ratio = Pl_t / Pl_s,
+    Area_Ratio      = Pa_t / Pa_s,
+    Shape_Index     = Pl_s / (2 * sqrt(pi * Pa_s)),
+    Compactness     = (4 * pi * Pa_s) / (Pl_s^2)
+  )
+}
+
+results <- lapply(seq_along(las_files), function(k) {
+  f <- las_files[k]
+  tree_id <- get_tree_id(f)
+  cat(sprintf("[%d/%d] TreeID %s\n", k, length(las_files), tree_id))
+  res <- tryCatch(calc_perforation(f), error = function(e) NULL)
+  if (is.null(res)) return(NULL)
+  cbind(data.frame(TreeID = tree_id, FileName = basename(f)), res)
+})
+
+perforation_df <- bind_rows(results) %>% arrange(TreeID)
+write.csv(perforation_df, file.path(metrics_dir, "4_crown_perforation.csv"), row.names = FALSE)
+cat("Crown perforation done:", nrow(perforation_df), "trees\n")
+```
+
+```{r gap-metrics}
+calc_gap <- function(las, file) {
+  df <- data.frame(X = las@data$X, Y = las@data$Y)
+  df <- df[complete.cases(df), ]
+  if (nrow(df) < min_points) return(NULL)
+
+  pts <- sf::st_as_sf(df, coords = c("X", "Y"), crs = NA)
+  hull <- tryCatch(
+    sf::st_make_valid(concaveman::concaveman(pts, concavity = gap_concavity, length_threshold = gap_length_threshold)),
+    error = function(e) NULL
+  )
+  if (is.null(hull)) return(NULL)
+
+  r <- terra::rast(xmin = min(df$X), xmax = max(df$X), ymin = min(df$Y), ymax = max(df$Y), resolution = vox_size)
+  r_mask <- terra::rasterize(terra::vect(hull), r, field = 1)
+  r_occ <- terra::rasterize(terra::vect(df, geom = c("X", "Y")), r, fun = "length")
+
+  inside <- !is.na(terra::values(r_mask))
+  total <- sum(inside)
+  if (total == 0) return(NULL)
+
+  occupied <- sum(!is.na(terra::values(r_occ)) & inside)
+  gap_fraction <- (total - occupied) / total
+
+  data.frame(
+    Crown_Area_m2 = round(as.numeric(sf::st_area(hull)), 3),
+    Total_Cells = total,
+    Occupied_Cells = occupied,
+    Empty_Cells = total - occupied,
+    GapFraction = round(gap_fraction, 4),
+    Canopy_Cover = round(1 - gap_fraction, 4)
+  )
+}
+
+gap_df <- run_batch(las_files, calc_gap, "gap fraction")
+save_metric(gap_df, "5_gap_fraction.csv")
+```
+
+# 7. Final selected 30 metrics and output files
+
+```{r final-selected-metrics}
+keep_metrics <- c(
+  "lad_min", "lad_max", "lad_mean", "lad_cv", "lad_sum",
+  "p_first", "p_intermidiate", "p_last", "p_single", "p_multiple",
+  "vFRall", "vFRcanopy", "vzrumple", "vzsd", "vzcv",
+  "OpenGapSpace", "ClosedGapSpace", "Euphotic", "Oligophotic",
+  "imax", "imean", "isd", "icv", "irange", "iskew", "ikurt",
+  "imean_first", "FD", "CrownPerforation", "GapFraction"
+)
+
+final_cols <- c("TreeID", keep_metrics)
+
+clean_metrics <- function(df) {
+  if (!("TreeID" %in% names(df)) && !("TreeID" %in% names(df))) {
+    return(tibble::tibble(treeID = numeric()))
+  }
+
+  df |>
+    dplyr::rename_with(~"TreeID", .cols = dplyr::any_of("TreeID")) |>
+    dplyr::select(-dplyr::any_of(c("FileName", "N_Points")))
+}
+
+final_df <- standard_df |>
+  clean_metrics() |>
+  dplyr::left_join(clean_metrics(intensity_df),   by = "TreeID") |>
+  dplyr::left_join(clean_metrics(fractal_df),     by = "TreeID") |>
+  dplyr::left_join(clean_metrics(perforation_df), by = "TreeID") |>
+  dplyr::left_join(clean_metrics(gap_df),         by = "TreeID")
+
+if (!"p_intermidiate" %in% names(final_df) && "p_intermediate" %in% names(final_df)) {
+  final_df <- final_df |> dplyr::rename(p_intermidiate = p_intermediate)
+}
+if (!"CrownPerforation" %in% names(final_df) && "CrownPerforation_pct" %in% names(final_df)) {
+  final_df <- final_df |> dplyr::rename(CrownPerforation = CrownPerforation_pct)
+}
+if (!"GapFraction" %in% names(final_df) && "GapFraction2D" %in% names(final_df)) {
+  final_df <- final_df |> dplyr::rename(GapFraction = GapFraction2D)
+}
+
+missing_cols <- setdiff(final_cols, names(final_df))
+if (length(missing_cols) > 0) {
+  warning("Requested columns not found and added as NA: ", paste(missing_cols, collapse = ", "))
+  final_df[missing_cols] <- NA_real_
+}
+
+final_df <- final_df |>
+  dplyr::select(dplyr::all_of(final_cols)) |>
+  dplyr::arrange(TreeID)
+
+out_csv <- file.path(metrics_dir, "06_Prediction Data.csv")
+readr::write_csv(final_df, out_csv)
+
+cat("FINAL: ", nrow(final_df), " trees x ", ncol(final_df), " columns\n", sep = "")
+cat("Saved: ", out_csv, "\n", sep = "")
+```
+
+
+
+
+
+
+
+
+

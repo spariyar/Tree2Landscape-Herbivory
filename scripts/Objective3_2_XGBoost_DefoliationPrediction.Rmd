@@ -1,0 +1,542 @@
+---
+title: "Tree-Level Defoliation Prediction Using Optimised XGBoost"
+author: "Shiva Pariyar"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+---
+
+# Purpose
+
+This R Markdown file applies the optimised UAV-LiDAR XGBoost model to predict tree-level defoliation for an independent metrics table. It reads the original modelling data, evaluates the fixed optimised model, refits the final model using all valid modelling data, predicts defoliation for `06_Prediction Data.csv`, and saves all outputs in `08_MetricsAndPrediction`.
+
+The workflow is robust to `NA`, `NaN`, `Inf`, and `-Inf` values. Non-finite predictor values are diagnosed, converted to missing values, and imputed using training-data medians before fitting or prediction.
+
+# 1. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+rm(list = ls(all = TRUE))
+gc()
+
+SEED     <- 2026
+DATA_DIR <- "Y:/Objective 3_Upscaling/data/30_13012025_Martin/08_MetricsAndPrediction"
+
+train_file <- file.path(DATA_DIR, "00_Modelling Data.csv")
+pred_file  <- file.path(DATA_DIR, "06_Prediction Data.csv")
+
+out_pred_csv       <- file.path(DATA_DIR, "07_30_XGBoost_Predicted_Defoliation.csv")
+out_pred_full_csv  <- file.path(DATA_DIR, "07_30_XGBoost_PredictionData_withPredictions.csv")
+out_eval_csv       <- file.path(DATA_DIR, "07_30_XGBoost_Model_Evaluation.csv")
+out_test_pred_csv  <- file.path(DATA_DIR, "07_30_XGBoost_TestSet_Predictions.csv")
+out_import_csv     <- file.path(DATA_DIR, "07_30_XGBoost_Feature_Importance.csv")
+out_model_rds      <- file.path(DATA_DIR, "07_30_XGBoost_Final_Model.rds")
+out_clean_csv      <- file.path(DATA_DIR, "07_30_XGBoost_DataCleaning_Report.csv")
+out_impute_csv     <- file.path(DATA_DIR, "07_30_XGBoost_TrainingMedian_ImputationValues.csv")
+
+if (!dir.exists(DATA_DIR)) {
+  dir.create(DATA_DIR, recursive = TRUE)
+}
+
+set.seed(SEED)
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center"
+)
+```
+
+# 2. Packages
+
+```{r packages}
+required_packages <- c("dplyr", "readr", "ggplot2", "xgboost")
+
+missing_packages <- setdiff(required_packages, rownames(installed.packages()))
+if (length(missing_packages) > 0) {
+  install.packages(missing_packages)
+}
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+# 3. Optimised XGBoost settings
+
+The following fixed hyperparameters are retained from the previously optimised tree-level XGBoost model.
+
+```{r model-settings}
+xgb_params <- list(
+  booster          = "gbtree",
+  objective        = "reg:squarederror",
+  eval_metric      = "rmse",
+  max_depth        = 10,
+  eta              = 0.05,
+  min_child_weight = 7,
+  subsample        = 0.7,
+  colsample_bytree = 0.8,
+  gamma            = 0.1
+)
+
+nrounds_final <- 100
+train_fraction <- 0.80
+response_col <- "Defoliation"
+tree_id_candidates <- c("treeID", "TreeID", "TreeId", "tree_id", "ID", "id")
+```
+
+# 4. Helper functions
+
+```{r helper-functions}
+read_required_csv <- function(path) {
+  if (!file.exists(path)) {
+    stop("File not found: ", path, call. = FALSE)
+  }
+
+  df <- readr::read_csv(path, show_col_types = FALSE) |>
+    as.data.frame(check.names = FALSE)
+
+  names(df) <- trimws(names(df))
+  df
+}
+
+standardise_tree_id <- function(df) {
+  id_found <- intersect(tree_id_candidates, names(df))
+
+  if (length(id_found) > 0 && !"treeID" %in% names(df)) {
+    names(df)[names(df) == id_found[1]] <- "treeID"
+  }
+
+  df
+}
+
+parse_numeric_like <- function(x) {
+  if (is.numeric(x)) {
+    y <- x
+  } else {
+    x_chr <- trimws(as.character(x))
+    x_chr[x_chr %in% c("", "NA", "NaN", "nan", "NULL", "null", "Inf", "inf",
+                       "Infinity", "infinity", "-Inf", "-inf", "-Infinity",
+                       "-infinity")] <- NA_character_
+    x_chr <- gsub(",", "", x_chr, fixed = TRUE)
+    x_chr <- gsub("%", "", x_chr, fixed = TRUE)
+    y <- suppressWarnings(as.numeric(x_chr))
+  }
+
+  y[is.nan(y) | is.infinite(y)] <- NA_real_
+  y
+}
+
+make_numeric_predictor_table <- function(df, predictor_names) {
+  out <- df[, predictor_names, drop = FALSE]
+  out[] <- lapply(out, parse_numeric_like)
+  out
+}
+
+get_predictor_names <- function(df, response = response_col) {
+  candidate_cols <- setdiff(names(df), c("treeID", response))
+  tmp <- df[, candidate_cols, drop = FALSE]
+  tmp[] <- lapply(tmp, parse_numeric_like)
+
+  is_usable <- vapply(tmp, function(x) any(is.finite(x)), logical(1))
+  predictors <- candidate_cols[is_usable]
+
+  dropped <- setdiff(candidate_cols, predictors)
+  if (length(dropped) > 0) {
+    message("Dropped non-numeric or fully missing columns: ", paste(dropped, collapse = ", "))
+  }
+
+  predictors
+}
+
+nonfinite_report <- function(df, predictors, dataset_name) {
+  x <- make_numeric_predictor_table(df, predictors)
+
+  data.frame(
+    Dataset         = rep(dataset_name, length(predictors)),
+    Predictor       = predictors,
+    Missing_NA      = vapply(x, function(z) sum(is.na(z) & !is.nan(z)), integer(1)),
+    NaN_N           = vapply(x, function(z) sum(is.nan(z)), integer(1)),
+    Positive_Inf    = vapply(x, function(z) sum(is.infinite(z) & z > 0), integer(1)),
+    Negative_Inf    = vapply(x, function(z) sum(is.infinite(z) & z < 0), integer(1)),
+    NonFinite_Total = vapply(x, function(z) sum(is.na(z) | is.nan(z) | is.infinite(z)), integer(1)),
+    stringsAsFactors = FALSE,
+    check.names = FALSE
+  )
+}
+
+make_imputation_values <- function(data, predictors) {
+  med <- vapply(predictors, function(v) {
+    x <- parse_numeric_like(data[[v]])
+    x <- x[is.finite(x)]
+
+    if (length(x) == 0) {
+      0
+    } else {
+      stats::median(x, na.rm = TRUE)
+    }
+  }, numeric(1))
+
+  data.frame(
+    Predictor = names(med),
+    TrainingMedianUsedForImputation = as.numeric(med),
+    stringsAsFactors = FALSE,
+    row.names = NULL
+  )
+}
+
+apply_imputation <- function(data, predictors, impute_table) {
+  out <- make_numeric_predictor_table(data, predictors)
+  impute_values <- stats::setNames(
+    impute_table$TrainingMedianUsedForImputation,
+    impute_table$Predictor
+  )
+
+  for (v in predictors) {
+    x <- out[[v]]
+    bad <- is.na(x) | is.nan(x) | is.infinite(x) | !is.finite(x)
+    if (any(bad)) {
+      x[bad] <- impute_values[[v]]
+    }
+    out[[v]] <- x
+  }
+
+  out
+}
+
+assert_xgb_ready <- function(data, predictors, dataset_name) {
+  mat <- data.matrix(data[, predictors, drop = FALSE])
+
+  if (any(!is.finite(mat))) {
+    bad_cols <- predictors[colSums(!is.finite(mat)) > 0]
+    stop(
+      dataset_name, " still contains non-finite predictor values after cleaning: ",
+      paste(bad_cols, collapse = ", "),
+      call. = FALSE
+    )
+  }
+
+  invisible(TRUE)
+}
+
+make_case_weights <- function(y) {
+  bins <- cut(
+    y,
+    breaks = seq(0, 100, 5),
+    include.lowest = TRUE,
+    right = TRUE
+  )
+
+  bin_freq <- table(bins)
+  weights <- 1 / as.numeric(bin_freq[as.character(bins)])
+  weights / mean(weights, na.rm = TRUE)
+}
+
+stratified_split <- function(data, response = response_col,
+                             p = train_fraction, seed = SEED) {
+  set.seed(seed)
+
+  bins <- cut(
+    data[[response]],
+    breaks = seq(0, 100, 5),
+    include.lowest = TRUE,
+    right = TRUE
+  )
+
+  grouped_index <- split(seq_len(nrow(data)), bins)
+
+  train_index <- unlist(lapply(grouped_index, function(i) {
+    i <- as.integer(i)
+
+    if (length(i) <= 1) {
+      return(i)
+    }
+
+    n_train <- floor(length(i) * p)
+    n_train <- max(1, min(n_train, length(i) - 1))
+    sample(i, size = n_train)
+  }))
+
+  train_index <- sort(unique(as.integer(train_index)))
+  test_index <- setdiff(seq_len(nrow(data)), train_index)
+
+  if (length(test_index) == 0) {
+    test_index <- sample(train_index, size = max(1, floor(0.2 * nrow(data))))
+    train_index <- setdiff(train_index, test_index)
+  }
+
+  list(
+    train   = data[train_index, , drop = FALSE],
+    test    = data[test_index, , drop = FALSE],
+    weights = make_case_weights(data[train_index, response])
+  )
+}
+
+evaluate_predictions <- function(observed, predicted) {
+  observed <- as.numeric(observed)
+  predicted <- as.numeric(predicted)
+  residual <- observed - predicted
+  sst <- sum((observed - mean(observed, na.rm = TRUE))^2, na.rm = TRUE)
+
+  data.frame(
+    Model = "Optimised XGBoost",
+    RMSE  = sqrt(mean(residual^2, na.rm = TRUE)),
+    MAE   = mean(abs(residual), na.rm = TRUE),
+    R2    = ifelse(sst == 0, NA_real_, 1 - sum(residual^2, na.rm = TRUE) / sst)
+  )
+}
+
+fit_xgb <- function(data, predictors, response = response_col, weights = NULL) {
+  assert_xgb_ready(data, predictors, "Training data")
+
+  x <- data.matrix(data[, predictors, drop = FALSE])
+  y <- data[[response]]
+
+  dmat <- xgboost::xgb.DMatrix(data = x, label = y, weight = weights)
+
+  xgboost::xgb.train(
+    params  = xgb_params,
+    data    = dmat,
+    nrounds = nrounds_final,
+    verbose = 0
+  )
+}
+
+predict_xgb <- function(model, data, predictors) {
+  assert_xgb_ready(data, predictors, "Prediction data")
+
+  dmat <- xgboost::xgb.DMatrix(
+    data = data.matrix(data[, predictors, drop = FALSE])
+  )
+
+  as.numeric(stats::predict(model, dmat))
+}
+```
+
+# 5. Import, diagnose, and prepare modelling data
+
+```{r import-modelling-data}
+modelling_raw <- read_required_csv(train_file) |>
+  standardise_tree_id()
+
+if (!response_col %in% names(modelling_raw)) {
+  stop("The modelling data must contain the response column: ", response_col,
+       call. = FALSE)
+}
+
+modelling_raw[[response_col]] <- parse_numeric_like(modelling_raw[[response_col]])
+
+modelling_raw <- modelling_raw[
+  is.finite(modelling_raw[[response_col]]) &
+    modelling_raw[[response_col]] >= 0 &
+    modelling_raw[[response_col]] <= 100,
+  ,
+  drop = FALSE
+]
+
+if (nrow(modelling_raw) < 5) {
+  stop("Too few valid modelling rows after filtering Defoliation to 0-100%.",
+       call. = FALSE)
+}
+
+predictors <- get_predictor_names(modelling_raw, response = response_col)
+
+if (length(predictors) == 0) {
+  stop("No usable numeric predictor variables were found.", call. = FALSE)
+}
+
+training_clean_report <- nonfinite_report(modelling_raw, predictors, "01_Modelling Data.csv")
+impute_table <- make_imputation_values(modelling_raw, predictors)
+model_predictors <- apply_imputation(modelling_raw, predictors, impute_table)
+
+modelling_data <- data.frame(
+  Defoliation = modelling_raw[[response_col]],
+  model_predictors,
+  check.names = FALSE
+)
+
+assert_xgb_ready(modelling_data, predictors, "Cleaned modelling data")
+
+readr::write_csv(impute_table, out_impute_csv)
+
+cat("Modelling data:", nrow(modelling_data), "trees x", length(predictors), "predictors\n")
+cat("Predictors used:\n")
+print(predictors)
+```
+
+# 6. Train-test evaluation
+
+```{r train-test-evaluation}
+split_data <- stratified_split(modelling_data, seed = SEED)
+
+test_model <- fit_xgb(
+  data       = split_data$train,
+  predictors = predictors,
+  weights    = split_data$weights
+)
+
+test_prediction_raw <- predict_xgb(
+  model      = test_model,
+  data       = split_data$test,
+  predictors = predictors
+)
+
+test_prediction <- pmin(pmax(test_prediction_raw, 0), 100)
+
+model_eval <- evaluate_predictions(
+  observed  = split_data$test[[response_col]],
+  predicted = test_prediction
+)
+
+readr::write_csv(model_eval, out_eval_csv)
+print(model_eval)
+```
+
+```{r save-test-predictions}
+test_prediction_output <- data.frame(
+  ObservedDefoliation_pct  = split_data$test[[response_col]],
+  PredictedDefoliation_raw = test_prediction_raw,
+  PredictedDefoliation_pct = test_prediction,
+  Residual_pct = split_data$test[[response_col]] - test_prediction
+)
+
+readr::write_csv(test_prediction_output, out_test_pred_csv)
+head(test_prediction_output)
+```
+
+```{r evaluation-plot, fig.width=7, fig.height=5}
+eval_plot_data <- data.frame(
+  Observed  = split_data$test[[response_col]],
+  Predicted = test_prediction
+)
+
+ggplot2::ggplot(eval_plot_data, ggplot2::aes(x = Observed, y = Predicted)) +
+  ggplot2::geom_point(alpha = 0.75, size = 2.4) +
+  ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  ggplot2::coord_equal(xlim = c(0, 100), ylim = c(0, 100)) +
+  ggplot2::labs(
+    x = "Observed defoliation (%)",
+    y = "Predicted defoliation (%)",
+    title = "Optimised XGBoost: observed vs predicted defoliation"
+  ) +
+  ggplot2::theme_bw()
+```
+
+# 7. Fit final model using all modelling data
+
+```{r final-model}
+full_weights <- make_case_weights(modelling_data[[response_col]])
+
+final_model <- fit_xgb(
+  data       = modelling_data,
+  predictors = predictors,
+  weights    = full_weights
+)
+
+model_object <- list(
+  model            = final_model,
+  predictors       = predictors,
+  params           = xgb_params,
+  nrounds          = nrounds_final,
+  seed             = SEED,
+  response         = response_col,
+  imputation_table = impute_table
+)
+
+saveRDS(model_object, out_model_rds)
+
+importance <- xgboost::xgb.importance(
+  feature_names = predictors,
+  model = final_model
+)
+
+readr::write_csv(importance, out_import_csv)
+print(head(importance, 30))
+```
+
+```{r importance-plot, fig.width=8, fig.height=6}
+xgboost::xgb.plot.importance(
+  importance_matrix = importance,
+  top_n = min(30, nrow(importance)),
+  main = "XGBoost feature importance"
+)
+```
+
+# 8. Predict independent data
+
+```{r predict-independent-data}
+prediction_raw <- read_required_csv(pred_file) |>
+  standardise_tree_id()
+
+id_output <- if ("treeID" %in% names(prediction_raw)) {
+  data.frame(treeID = prediction_raw$treeID)
+} else {
+  data.frame(treeID = seq_len(nrow(prediction_raw)))
+}
+
+missing_predictors <- setdiff(predictors, names(prediction_raw))
+extra_columns <- setdiff(names(prediction_raw), c("treeID", response_col, predictors))
+
+if (length(missing_predictors) > 0) {
+  stop(
+    "The prediction data are missing required model predictors: ",
+    paste(missing_predictors, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+prediction_clean_report <- nonfinite_report(prediction_raw, predictors, "06_Prediction Data.csv")
+cleaning_report <- rbind(training_clean_report, prediction_clean_report)
+readr::write_csv(cleaning_report, out_clean_csv)
+
+prediction_data <- apply_imputation(prediction_raw, predictors, impute_table)
+assert_xgb_ready(prediction_data, predictors, "Cleaned prediction data")
+
+predicted_raw <- predict_xgb(
+  model      = final_model,
+  data       = prediction_data,
+  predictors = predictors
+)
+
+predicted_pct <- pmin(pmax(predicted_raw, 0), 100)
+
+prediction_output <- data.frame(
+  id_output,
+  PredictedDefoliation_raw = predicted_raw,
+  PredictedDefoliation_pct = predicted_pct
+)
+
+prediction_full_output <- data.frame(
+  prediction_raw,
+  PredictedDefoliation_raw = predicted_raw,
+  PredictedDefoliation_pct = predicted_pct,
+  check.names = FALSE
+)
+
+readr::write_csv(prediction_output, out_pred_csv)
+readr::write_csv(prediction_full_output, out_pred_full_csv)
+
+cat("Prediction data:", nrow(prediction_output), "trees\n")
+cat("Ignored extra columns:", ifelse(length(extra_columns) == 0,
+                                    "none",
+                                    paste(extra_columns, collapse = ", ")), "\n")
+cat("Saved compact prediction CSV:", out_pred_csv, "\n")
+cat("Saved full prediction CSV:", out_pred_full_csv, "\n")
+cat("Saved model object:", out_model_rds, "\n")
+cat("Saved evaluation CSV:", out_eval_csv, "\n")
+cat("Saved importance CSV:", out_import_csv, "\n")
+cat("Saved data-cleaning report:", out_clean_csv, "\n")
+cat("Saved imputation values:", out_impute_csv, "\n")
+```
+
+# 9. Output summary
+
+```{r output-summary}
+summary(prediction_output$PredictedDefoliation_pct)
+head(prediction_output)
+```
+
+
+

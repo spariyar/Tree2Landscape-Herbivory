@@ -1,0 +1,24 @@
+# Ignore LiDAR point cloud files
+*.las
+*.LAS
+*.laz
+*.LAZ
+
+# Ignore temporary/system files
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+
+# Ignore R temporary files
+.Rhistory
+.RData
+.Rproj.user/
+
+# Ignore Python cache
+__pycache__/
+*.pyc
+
+# Ignore ArcGIS/QGIS lock files
+*.lock
+*.sr.lock
