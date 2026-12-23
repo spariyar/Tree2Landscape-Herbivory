@@ -1,0 +1,2284 @@
+---
+title: "Sentinel upscaling of UAV LiDAR-derived foliar herbivory"
+subtitle: "Reproducible 12-predictor analysis and manuscript figures"
+author: "Shiva Pariyar"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: false
+    code_folding: hide
+    theme: flatly
+params:
+  mode: "full"                 # full: recompute; figures: redraw from saved state
+  figure: "all"                # all or one figure selector listed below
+  quick_test: false            # NEVER report quick-test outputs
+  run_buffer_sensitivity: true # extra nested CV, time-consuming
+  install_missing: false       # reproducibility: install packages deliberately
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE,
+                      fig.align="center", dpi=180, comment="#>")
+START_TIME <- Sys.time()
+FIGURES_ONLY <- identical(params$mode, "figures")
+stopifnot(params$mode %in% c("full", "figures"))
+want <- function(figure) identical(params$figure, "all") || identical(params$figure, figure)
+RUN_LABEL <- if (isTRUE(params$quick_test)) "QUICK_TEST_NOT_FOR_MANUSCRIPT" else "FULL"
+```
+
+
+# 01. Configuration and reproducibility
+
+## 01.1 Paths and settings
+
+```{r config-paths}
+INPUT_NAME <- "Upscaling Data.csv"
+requested <- Sys.getenv("HERB_DATA_FILE", "")
+candidates <- c(requested, file.path(getwd(), INPUT_NAME),
+                file.path(getwd(), "data", INPUT_NAME),
+                file.path(dirname(getwd()), INPUT_NAME))
+candidates <- unique(candidates[nzchar(candidates)])
+found <- candidates[file.exists(candidates)]
+if (!length(found)) stop("Input CSV not found. Place it beside this Rmd or set HERB_DATA_FILE.")
+DATA_FILE <- normalizePath(found[1])
+OUTPUT_DIR <- Sys.getenv("HERB_OUTPUT_DIR", paste0("Upscaling_12Predictors_", RUN_LABEL))
+MAIN_DIR <- file.path(OUTPUT_DIR, "manuscript_figures")
+SUPP_DIR <- file.path(OUTPUT_DIR, "supplementary_figures")
+DIAG_DIR <- file.path(OUTPUT_DIR, "diagnostic_figures")
+TAB_DIR <- file.path(OUTPUT_DIR, "tables")
+PRED_DIR <- file.path(OUTPUT_DIR, "predictions")
+for (p in c(OUTPUT_DIR, MAIN_DIR, SUPP_DIR, DIAG_DIR, TAB_DIR, PRED_DIR))
+  dir.create(p, recursive=TRUE, showWarnings=FALSE)
+STATE_PATH <- file.path(OUTPUT_DIR, "analysis_state.rds")
+PARTITION_SEEDS <- if (isTRUE(params$quick_test)) c(7L, 2026L) else
+  c(7L, 13L, 21L, 42L, 55L, 77L, 101L, 256L, 512L, 2026L)
+PRIMARY_SEED <- 2026L
+N_OUTER <- 5L; N_INNER <- 3L; N_BLOCKS <- 6L
+BUFFER <- c(Martin=30, Lawson=30, Dillon=60) # metres: NOT spatial variogram ranges
+TUNE_BUDGET <- if (isTRUE(params$quick_test)) 3L else 50L
+RF_TREES <- if (isTRUE(params$quick_test)) 150L else 500L
+N_IMPORTANCE <- if (isTRUE(params$quick_test)) 3L else 30L
+N_BOOT <- if (isTRUE(params$quick_test)) 100L else 1000L
+N_MORAN <- if (isTRUE(params$quick_test)) 99L else 999L
+MIN_OUTER_PX <- 50L; MIN_OUTER_BLOCKS <- 3L
+MIN_INNER_PX <- 30L; MIN_INNER_BLOCKS <- 2L
+ALGORITHM_POLICY <- "AUTO" # AUTO selects from fused comparison; set to "RF" only as an explicit override
+FINAL_ALGORITHM <- NA_character_ # assigned after the fused algorithm comparison
+DESIGN_KEY <- paste(unname(tools::md5sum(DATA_FILE)),RUN_LABEL,ALGORITHM_POLICY,
+  paste(PARTITION_SEEDS,collapse=","),TUNE_BUDGET,RF_TREES,
+  paste(names(BUFFER),BUFFER,collapse=","),params$run_buffer_sensitivity,sep="|")
+if (getRversion() < package_version("4.1.0")) stop("R >= 4.1.0 required for native pipe syntax")
+set.seed(2026)
+```
+
+
+
+## 01.2 Package requirements
+
+
+```{r config-packages}
+required <- c("dplyr", "tidyr", "ggplot2", "patchwork", "randomForest",
+              "xgboost", "e1071", "nnet", "pls", "FNN", "spdep", "knitr", "scales")
+missing <- required[!vapply(required, requireNamespace, logical(1), quietly=TRUE)]
+if (length(missing) && isTRUE(params$install_missing)) {
+  install.packages(missing, repos="https://cloud.r-project.org")
+  missing <- missing[!vapply(missing, requireNamespace, logical(1), quietly=TRUE)]
+}
+if (length(missing)) stop("Missing R packages: ", paste(missing, collapse=", "))
+stopifnot("rmarkdown package is required to Knit" = requireNamespace("rmarkdown", quietly=TRUE))
+```
+
+
+
+## 01.3 Figure and table exports
+
+
+```{r config-style}
+STAND_COL <- c(Martin="#2666A6", Lawson="#D89025", Dillon="#19966A")
+SENSOR_COL <- c(`Sentinel-1`="#D55E00", `Sentinel-2`="#0072B2", Fusion="#009E73")
+GROUP_COL <- c(`Canopy greenness`="#0072B2", `Canopy moisture`="#56B4E9",
+               `S1 backscatter`="#D55E00", `S1 ratios/indices`="#CC79A7")
+PLOT_FONT <- 10
+publication_theme <- function() ggplot2::theme_classic(base_size=PLOT_FONT) +
+  ggplot2::theme(axis.text=ggplot2::element_text(colour="#222222"),
+    axis.title=ggplot2::element_text(face="plain", colour="#222222"),
+    panel.grid.major.y=ggplot2::element_line(colour="#E8E8E8",linewidth=.25),
+    panel.grid.major.x=ggplot2::element_line(colour="#F0F0F0",linewidth=.20),
+    legend.position="bottom", legend.title=ggplot2::element_blank(),
+    legend.key=ggplot2::element_blank(),
+    plot.margin=ggplot2::margin(9,12,9,9),
+    plot.tag=ggplot2::element_text(face="bold",size=14,colour="#111111"),
+    plot.tag.position=c(0.01,0.99),
+    plot.title=ggplot2::element_text(face="bold",size=11,colour="#111111"),
+    strip.background=ggplot2::element_rect(fill="#F2F4F5",colour="#D3D6D8"),
+    strip.text=ggplot2::element_text(face="bold",size=9))
+ggplot2::theme_set(publication_theme())
+
+save_figure <- function(plot, name, kind=c("main","supp","diagnostic"), w=7, h=4.5) {
+  kind <- match.arg(kind)
+  folder <- switch(kind, main=MAIN_DIR, supp=SUPP_DIR, diagnostic=DIAG_DIR)
+  stem <- file.path(folder, name)
+  ggplot2::ggsave(paste0(stem,".png"), plot=plot, width=w,height=h,units="in",
+                  dpi=600, bg="white", limitsize=FALSE)
+  ggplot2::ggsave(paste0(stem,".pdf"), plot=plot, width=w,height=h,units="in",
+                  device="pdf", bg="white", limitsize=FALSE)
+  print(plot)
+  invisible(stem)
+}
+save_table <- function(x, name) {
+  utils::write.csv(x, file.path(TAB_DIR, paste0(name,".csv")), row.names=FALSE,na="")
+  invisible(x)
+}
+mean_sd <- function(x, digits=3) sprintf(paste0("%.",digits,"f (%.",digits,"f)"),
+                                           mean(x,na.rm=TRUE),sd(x,na.rm=TRUE))
+```
+
+
+
+## 01.4 Restore a completed analysis for figure redraws
+
+
+```{r state-load}
+if (FIGURES_ONLY) {
+  if (!file.exists(STATE_PATH))
+    stop("No saved analysis_state.rds. Knit once with mode: full before figure-only mode.")
+  state <- readRDS(STATE_PATH)
+  if (!identical(state$input_md5, unname(tools::md5sum(DATA_FILE))))
+    stop("Input CSV has changed. Run mode: full before redrawing figures.")
+  if (!identical(state$design_key, DESIGN_KEY))
+    stop("Analysis settings changed. Run mode: full before redrawing figures.")
+  list2env(state$objects, envir=environment())
+  message("Loaded analysis state: no modelling will be rerun.")
+}
+```
+
+
+# 02. Input data and reference distribution
+
+## 02.1 Validate the 670-pixel dataset and twelve predictors
+
+```{r data-validate}
+if (!FIGURES_ONLY) {
+  d <- utils::read.csv(DATA_FILE, stringsAsFactors=FALSE, check.names=FALSE)
+
+  # Repair malformed CSV headers BEFORE group_by(), as_tibble(), or modelling.
+  # The supplied CSV has blank headers at columns 20-22. Drop an unnamed
+  # column only when it is completely empty; keep useful unnamed data.
+  blank_headers <- which(is.na(names(d)) | !nzchar(trimws(names(d))))
+  if (length(blank_headers)) {
+    empty_column <- vapply(d[blank_headers], function(x) {
+      all(is.na(x) | trimws(as.character(x)) == "")
+    }, logical(1))
+    to_drop <- blank_headers[empty_column]
+    if (length(to_drop)) {
+      message("Removing empty unnamed CSV columns: ", paste(to_drop, collapse=", "))
+      d <- d[, -to_drop, drop=FALSE]
+    }
+    remaining_blank <- which(is.na(names(d)) | !nzchar(trimws(names(d))))
+    if (length(remaining_blank)) {
+      names(d)[remaining_blank] <- paste0("unnamed_col_", remaining_blank)
+      message("Assigned names to nonempty unnamed columns: ",
+              paste(remaining_blank, collapse=", "))
+    }
+  }
+  if (anyDuplicated(names(d)))
+    stop("Duplicate CSV column names remain. Please inspect your input header.")
+  stopifnot(!anyNA(names(d)), all(nzchar(names(d))))
+
+  d <- d[,!grepl("^(Unnamed|X\\.|X$)", names(d)),drop=FALSE]
+  if (!"Herbivory" %in% names(d) && "Defoliation" %in% names(d))
+    names(d)[names(d)=="Defoliation"] <- "Herbivory"
+  S1 <- c("VV_dB","VH_dB","CR_dB","RVI","DPSVIm")
+  S2 <- c("EVI","GNDVI","NDVI","OSAVI","SR","TCG","MSI")
+  FUSED <- c(S1,S2)
+  SENSORS <- list(`Sentinel-1`=S1, `Sentinel-2`=S2, Fusion=FUSED)
+  PRED_GROUPS <- list(`Canopy greenness`=c("EVI","GNDVI","NDVI","OSAVI","SR","TCG"),
+                      `Canopy moisture`="MSI",
+                      `S1 backscatter`=c("VV_dB","VH_dB"),
+                      `S1 ratios/indices`=c("CR_dB","RVI","DPSVIm"))
+  needed <- c("Stand","PixelID","Longitude","Latitude","Herbivory","CrownCover",FUSED)
+  stopifnot("Required columns absent"=all(needed %in% names(d)),
+            "Predictors must be numeric"=all(vapply(d[FUSED],is.numeric,logical(1))),
+            "No missing predictors or response"=!anyNA(d[c(FUSED,"Herbivory")]),
+            "Response must be 0-100"=all(d$Herbivory>=0 & d$Herbivory<=100),
+            "Pixel identifiers must be unique"=!anyDuplicated(d[c("Stand","PixelID")]),
+            "All predictors must vary"=all(vapply(d[FUSED],sd,numeric(1))>0),
+            "Predictor definitions must total 12"=length(unique(FUSED))==12L)
+  STANDS <- c("Martin","Lawson","Dillon")
+  stopifnot("Expected exactly these three study stands"=setequal(unique(d$Stand),STANDS),
+            "NZTM easting expected in Longitude column"=all(d$Longitude>1e6 & d$Longitude<3e6),
+            "NZTM northing expected in Latitude column"=all(d$Latitude>4e6 & d$Latitude<7e6))
+  d$Stand <- factor(d$Stand, levels=STANDS)
+  y <- d$Herbivory
+  coords <- as.matrix(d[c("Longitude","Latitude")]); storage.mode(coords)<-"double"
+  d$Severity <- cut(y,breaks=c(0,25,50,75,Inf),right=FALSE,include.lowest=TRUE,
+                    labels=c("Low (<25%)","Medium (25–<50%)",
+                             "High (50–<75%)","Severe (≥75%)"))
+  message(nrow(d)," pixels; 5 S1 + 7 S2 predictors; ",length(STANDS)," stands.")
+}
+```
+
+## 02.2 Stand summaries and reference variance decomposition
+
+```{r data-describe}
+if (!FIGURES_ONLY) {
+  tab_stands <- dplyr::summarise(dplyr::group_by(d,Stand),n=dplyr::n(),
+                    mean=mean(Herbivory),sd=sd(Herbivory),min=min(Herbivory),
+                    max=max(Herbivory),.groups="drop")
+  stand_mean_all <- ave(y,d$Stand,FUN=mean)  # descriptive ONLY, never used in fitting
+  SST <- sum((y-mean(y))^2)
+  SS_between <- sum((stand_mean_all-mean(y))^2)
+  SS_within <- sum((y-stand_mean_all)^2)
+  stopifnot(isTRUE(all.equal(SST,SS_between+SS_within,tolerance=1e-8)))
+  tab_variance <- data.frame(Component=c("Between stands","Within stands"),
+    sum_of_squares=c(SS_between,SS_within),
+    percent_of_total=100*c(SS_between,SS_within)/SST)
+  save_table(tab_stands,"S01_stand_descriptives")
+  save_table(tab_variance,"T02_reference_variance_decomposition")
+  knitr::kable(tab_stands,digits=2,caption="UAV LiDAR-derived pixel response; not field measurements")
+  knitr::kable(tab_variance,digits=2,
+               caption="Descriptive decomposition; neither component is an attribution to Sentinel predictors")
+}
+```
+
+## 02.3 Within-stand predictor correlations
+
+```{r data-correlations}
+if (!FIGURES_ONLY) {
+  x_centred <- sapply(FUSED,function(variable)
+    d[[variable]]-ave(d[[variable]],d$Stand,FUN=mean))
+  reference_centred <- y-ave(y,d$Stand,FUN=mean)
+  corr_matrix <- stats::cor(x_centred)
+  corr_response <- stats::cor(x_centred,reference_centred)
+  tab_corr_predictors <- data.frame(Variable=FUSED,
+    Within_stand_r=as.numeric(corr_response))
+  save_table(tab_corr_predictors,"S02b_predictor_response_correlations")
+}
+```
+
+# 03. Spatial validation and block diagnostics
+
+## 03.1 Construct stand-specific spatial blocks
+
+```{r spatial-helpers}
+if (!FIGURES_ONLY) {
+  make_blocks <- function(seed) {
+    blocks <- integer(nrow(d)); offset <- 0L
+    for (s in STANDS) {
+      ids <- which(d$Stand==s)
+      set.seed(as.integer(seed))
+      blocks[ids] <- stats::kmeans(coords[ids,,drop=FALSE],centers=N_BLOCKS,
+                                  nstart=25)$cluster+offset
+      offset <- offset+N_BLOCKS
+    }
+    blocks
+  }
+  assign_outer <- function(blocks,seed) {
+    folds <- integer(nrow(d)); set.seed(as.integer(seed)+1L)
+    for (s in STANDS) {
+      ix <- which(d$Stand==s); b <- sample(unique(blocks[ix]))
+      sizes <- vapply(b,function(z) sum(blocks[ix]==z),integer(1))
+      loads <- numeric(N_OUTER)
+      for (z in b[order(-sizes)]) {
+        f <- which.min(loads); folds[blocks==z] <- f
+        loads[f] <- loads[f]+sum(blocks==z)
+      }
+    }
+    folds
+  }
+  exclude_buffer <- function(test,train,buffers=BUFFER) {
+    keep <- integer()
+    for (s in STANDS) {
+      tr <- train[d$Stand[train]==s]; te <- test[d$Stand[test]==s]
+      if (!length(tr)) next
+      if (!length(te) || buffers[[s]]<=0) {keep <- c(keep,tr); next}
+      nearest <- FNN::get.knnx(data=coords[te,,drop=FALSE],
+                     query=coords[tr,,drop=FALSE], k=1)$nn.dist[,1]
+      keep <- c(keep,tr[nearest>=buffers[[s]]])
+    }
+    sort(unique(keep))
+  }
+  feasible <- function(rows,blocks,stands,minimum_pixels,minimum_blocks) {
+    all(vapply(stands,function(s) {
+      ix <- rows[d$Stand[rows]==s]
+      length(ix)>=minimum_pixels && length(unique(blocks[ix]))>=minimum_blocks
+    },logical(1)))
+  }
+}
+```
+
+## 03.2 Generate buffered outer and inner folds
+
+```{r spatial-plan}
+if (!FIGURES_ONLY) {
+  build_plan <- function(seed,buffers=BUFFER) {
+    b <- make_blocks(seed); of <- assign_outer(b,seed)
+    lapply(seq_len(N_OUTER),function(f) {
+      te <- which(of==f)
+      tr <- exclude_buffer(te,which(of!=f),buffers)
+      if (!feasible(tr,b,STANDS,MIN_OUTER_PX,MIN_OUTER_BLOCKS))
+        return(list(fold=f,usable=FALSE,test=te,blocks=b,reason="Outer train infeasible"))
+      set.seed(as.integer(seed)+100L+f)
+      inner_id <- setNames(rep(NA_integer_,length(unique(b[tr]))),as.character(unique(b[tr])))
+      for (s in STANDS) {
+        ids <- sample(unique(b[tr][d$Stand[tr]==s]))
+        inner_id[as.character(ids)] <- rep(seq_len(N_INNER),length.out=length(ids))
+      }
+      inner <- lapply(seq_len(N_INNER),function(j) {
+        tei <- tr[inner_id[as.character(b[tr])]==j]
+        tri <- exclude_buffer(tei,setdiff(tr,tei),buffers)
+        list(train=tri,test=tei,usable=length(tei)>=10 &&
+          feasible(tri,b,STANDS,MIN_INNER_PX,MIN_INNER_BLOCKS))
+      })
+      list(fold=f,usable=sum(vapply(inner,`[[`,logical(1),"usable"))>=2,
+           test=te,train=tr,inner=inner,blocks=b,
+           model_seed=as.integer(seed)*1000L+f,reason="")
+    })
+  }
+  PLANS <- setNames(lapply(PARTITION_SEEDS,build_plan),as.character(PARTITION_SEEDS))
+  tab_folds <- do.call(rbind,lapply(names(PLANS),function(seed)
+    do.call(rbind,lapply(PLANS[[seed]],function(P)
+      data.frame(seed=as.integer(seed),fold=P$fold,usable=P$usable,
+                 n_test=length(P$test),n_train=if(P$usable)length(P$train)else NA_integer_)))))
+  coverage <- stats::aggregate(n_test~seed,data=tab_folds[tab_folds$usable,,drop=FALSE],sum)
+  if (!nrow(coverage)) stop("No usable spatial folds: inspect geometry and buffer settings.")
+  if (any(coverage$n_test<nrow(d)))
+    warning("Some folds are infeasible: evaluation coverage is incomplete. Inspect S03_fold_coverage.csv.")
+  save_table(tab_folds,"S03_fold_coverage")
+  knitr::kable(coverage,caption="Assessed pixels by spatial partition; denominator is 670")
+}
+```
+
+## 03.3 Adjusted Rand index (ARI) stability across seeds
+
+```{r spatial-partition-ari-diagnostic}
+if (!FIGURES_ONLY) {
+  # Compare the stored pixel-level memberships across the ten seeds.
+  # ARI measures membership stability, not spatial independence.
+  choose2 <- function(x) as.numeric(x) * (as.numeric(x) - 1) / 2
+  adjusted_rand <- function(a, b) {
+    t <- table(a, b)
+    n_pairs <- choose2(sum(t))
+    observed <- sum(choose2(t))
+    rows <- sum(choose2(rowSums(t)))
+    cols <- sum(choose2(colSums(t)))
+    expected <- rows * cols / n_pairs
+    denominator <- 0.5 * (rows + cols) - expected
+    if (abs(denominator) < 1e-12)
+      return(if (identical(outer(a, a, "=="), outer(b, b, "=="))) 1 else NA_real_)
+    (observed - expected) / denominator
+  }
+  get_labels <- function(seed) {
+    plan <- PLANS[[as.character(seed)]]
+    blocks <- as.integer(plan[[1]]$blocks)
+    stopifnot(length(blocks) == nrow(d),
+              all(vapply(plan, function(P) identical(as.integer(P$blocks), blocks), logical(1))))
+    fold <- rep(NA_integer_, nrow(d))
+    for (P in plan) {
+      if (any(!is.na(fold[P$test]))) stop("Overlapping outer test rows at seed ", seed)
+      fold[P$test] <- P$fold
+    }
+    if (anyNA(fold)) stop("Incomplete outer allocation at seed ", seed)
+    list(block=blocks, outer_fold=fold)
+  }
+  layouts <- setNames(lapply(PARTITION_SEEDS, get_labels), as.character(PARTITION_SEEDS))
+  seed_pairs <- utils::combn(as.character(PARTITION_SEEDS), 2, simplify=FALSE)
+  ari_pairs <- dplyr::bind_rows(lapply(STANDS, function(site) {
+    ix <- which(d$Stand == site)
+    dplyr::bind_rows(lapply(seed_pairs, function(pair) {
+      x <- layouts[[pair[1]]]; z <- layouts[[pair[2]]]
+      data.frame(Stand=site, seed_1=as.integer(pair[1]), seed_2=as.integer(pair[2]),
+        n_pixels=length(ix),
+        block_ARI=adjusted_rand(x$block[ix], z$block[ix]),
+        outer_fold_ARI=adjusted_rand(x$outer_fold[ix], z$outer_fold[ix]))
+    }))
+  }))
+  ari_summary <- ari_pairs |>
+    dplyr::group_by(Stand) |>
+    dplyr::summarise(n_pixels=dplyr::first(n_pixels), n_seed_pairs=dplyr::n(),
+      block_ARI_median=stats::median(block_ARI, na.rm=TRUE),
+      block_ARI_Q1=as.numeric(stats::quantile(block_ARI, .25, na.rm=TRUE)),
+      block_ARI_Q3=as.numeric(stats::quantile(block_ARI, .75, na.rm=TRUE)),
+      outer_fold_ARI_median=stats::median(outer_fold_ARI, na.rm=TRUE),
+      outer_fold_ARI_Q1=as.numeric(stats::quantile(outer_fold_ARI, .25, na.rm=TRUE)),
+      outer_fold_ARI_Q3=as.numeric(stats::quantile(outer_fold_ARI, .75, na.rm=TRUE)),
+      .groups="drop")
+  stopifnot(nrow(ari_pairs)==length(STANDS)*choose(length(PARTITION_SEEDS),2))
+  save_table(ari_pairs, "T03a_pairwise_spatial_partition_ARI")
+  save_table(ari_summary, "T03b_spatial_partition_ARI_summary")
+  knitr::kable(ari_summary, digits=3, caption="Spatial-block and outer-fold stability")
+}
+```
+
+## 03.4 Empirical spatial-dependence diagnostic
+
+```{r spatial-dependence}
+if (!FIGURES_ONLY) {
+  response_centred <- y-ave(y,d$Stand,FUN=mean)
+  lag_breaks <- seq(0,180,by=15)
+  empirical_variogram <- function(site) {
+    i <- which(d$Stand==site)
+    distances <- as.matrix(stats::dist(coords[i,,drop=FALSE]))
+    values <- response_centred[i]
+    squared <- outer(values,values,function(a,b).5*(a-b)^2)
+    upper <- upper.tri(distances)
+    do.call(rbind,lapply(seq_len(length(lag_breaks)-1),function(k) {
+      use <- upper & distances>=lag_breaks[k]&distances<lag_breaks[k+1]
+      if(sum(use)<60)return(NULL)
+      data.frame(Stand=site,lag_m=mean(lag_breaks[k:(k+1)]),
+                 semivariance=mean(squared[use]),pairs=sum(use))
+    }))
+  }
+  tab_variogram <- do.call(rbind,lapply(STANDS,empirical_variogram))
+  save_table(tab_variogram,"S03b_empirical_variogram")
+}
+```
+
+
+Empirical semivariances are descriptive. The optional 95%-of-maximum
+semivariance marker is **not** a fitted exponential variogram range.
+
+## 03.5 Representative block and fold membership for mapping
+
+```{r spatial-primary-map-data}
+if (!FIGURES_ONLY) {
+  map_plan <- PLANS[[as.character(PRIMARY_SEED)]]
+  usable_maps <- Filter(function(x)isTRUE(x$usable),map_plan)
+  if (!length(usable_maps)) stop("The primary partition has no usable spatial fold")
+  map_P <- usable_maps[[1]]
+  map_data <- d
+  map_data$block <- factor(map_P$blocks)
+  map_data$block_local <- factor(((map_P$blocks-1L) %% N_BLOCKS)+1L,
+                                 levels=seq_len(N_BLOCKS))
+  map_data$status <- "Excluded by buffer"
+  map_data$status[map_P$test] <- "Test"
+  map_data$status[map_P$train] <- "Train"
+  stopifnot(!any(intersect(map_P$test,map_P$train)))
+  map_data$status <- factor(map_data$status,
+                            levels=c("Train","Test","Excluded by buffer"))
+  map_data$x <- ave(map_data$Longitude,map_data$Stand,FUN=function(v)v-min(v))
+  map_data$y <- ave(map_data$Latitude,map_data$Stand,FUN=function(v)v-min(v))
+  map_fold_number <- map_P$fold
+}
+```
+
+# 04. Model specification and nested tuning
+
+## 04.1 Scores and training-only centring
+
+```{r model-preparation}
+if (!FIGURES_ONLY) {
+  score <- function(obs,pred) {
+    ok <- is.finite(obs)&is.finite(pred); obs <- obs[ok];pred <- pred[ok]
+    if (length(obs)<5L) return(c(R2=NA_real_,RMSE=NA_real_,MAE=NA_real_,Bias=NA_real_))
+    sse <- sum((obs-pred)^2);sst <- sum((obs-mean(obs))^2)
+    c(R2=if(sst>0) 1-sse/sst else NA_real_,RMSE=sqrt(mean((obs-pred)^2)),
+      MAE=mean(abs(obs-pred)),Bias=mean(pred-obs))
+  }
+  prep_fold <- function(train,test,predictors) {
+    xx <- as.matrix(d[,predictors,drop=FALSE])
+    means_y <- tapply(y[train],as.character(d$Stand[train]),mean)
+    means_x <- sapply(predictors,function(v) tapply(d[[v]][train],as.character(d$Stand[train]),mean))
+    if (is.null(dim(means_x))) means_x <- matrix(means_x,ncol=1)
+    rownames(means_x) <- names(means_y);colnames(means_x)<-predictors
+    take_y <- function(ix) as.numeric(means_y[as.character(d$Stand[ix])])
+    centre_x <- function(ix) {
+      z <- xx[ix,,drop=FALSE];stand <- as.character(d$Stand[ix])
+      for (s in unique(stand)) z[stand==s,] <-
+        sweep(z[stand==s,,drop=FALSE],2,means_x[s,],"-")
+      z
+    }
+    xtr <- centre_x(train); xte <- centre_x(test)
+    # Fit scaling ONLY on the training observations in each inner/outer fit.
+    mu <- colMeans(xtr);sigma <- apply(xtr,2,stats::sd)
+    sigma[!is.finite(sigma)|sigma<1e-8] <- 1
+    transform <- function(x) sweep(sweep(x,2,mu,"-"),2,sigma,"/")
+    list(xtr=transform(xtr),xte=transform(xte),
+         ytr=y[train]-take_y(train),yte=y[test]-take_y(test),
+         stand_mean=take_y(test),global_mean=rep(mean(y[train]),length(test)))
+  }
+  stand_rmse <- function(actual,pred,stands) {
+    r <- actual-pred
+    mean(vapply(unique(as.character(stands)),function(s)
+      sqrt(mean(r[as.character(stands)==s]^2)),numeric(1)))
+  }
+}
+```
+
+## 04.2 Hyperparameter search spaces
+
+```{r model-configurations}
+if (!FIGURES_ONLY) {
+  ALGORITHMS <- c("RF","XGBoost","SVR","ANN","PLSR")
+  log_uniform <- function(n,a,b) exp(stats::runif(n,log(a),log(b)))
+  config_space <- function(algorithm,np,budget,seed) {
+    set.seed(seed)
+    switch(algorithm,
+      RF=expand.grid(mtry=seq_len(np),nodesize=c(3L,5L,10L)),
+      XGBoost=data.frame(max_depth=sample(c(2L,3L,4L,6L),budget,TRUE),
+        eta=log_uniform(budget,.015,.2),min_child_weight=sample(c(1,3,5),budget,TRUE),
+        subsample=runif(budget,.7,1),colsample_bytree=runif(budget,.7,1),
+        nrounds=sample(c(80L,140L,220L,300L),budget,TRUE)),
+      SVR=data.frame(cost=log_uniform(budget,.1,100),gamma=log_uniform(budget,1e-4,.5)),
+      ANN=data.frame(size=sample(2:8,budget,TRUE),decay=log_uniform(budget,1e-4,.5)),
+      PLSR=data.frame(ncomp=seq_len(min(np,8L))))
+  }
+  pick_configs <- function(z,n,seed) {
+    if (nrow(z)<=n)return(z)
+    set.seed(seed);z[sample.int(nrow(z),n),,drop=FALSE]
+  }
+}
+```
+
+## 04.3 Model fitting and prediction
+
+```{r model-single-fit}
+if (!FIGURES_ONLY) {
+  # Fit a model once. Keep the fitted object for importance diagnostics.
+  fit_model_object <- function(algorithm,cfg,z_train,y_train,seed) {
+    set.seed(as.integer(seed))
+    switch(algorithm,
+      RF=randomForest::randomForest(x=z_train,y=y_train,
+        mtry=min(as.integer(cfg$mtry),ncol(z_train)),ntree=RF_TREES,
+        nodesize=as.integer(cfg$nodesize)),
+      XGBoost=xgboost::xgb.train(params=list(objective="reg:squarederror",
+        max_depth=as.integer(cfg$max_depth),eta=cfg$eta,
+        min_child_weight=cfg$min_child_weight,subsample=cfg$subsample,
+        colsample_bytree=cfg$colsample_bytree,nthread=1),
+        data=xgboost::xgb.DMatrix(data=z_train,label=y_train),
+        nrounds=as.integer(cfg$nrounds),verbose=0),
+      SVR=e1071::svm(x=z_train,y=y_train,kernel="radial",cost=cfg$cost,
+                     gamma=cfg$gamma,scale=FALSE),
+      ANN=nnet::nnet(x=z_train,y=y_train,size=as.integer(cfg$size),
+                     decay=cfg$decay,linout=TRUE,maxit=400,trace=FALSE,MaxNWts=10000),
+      PLSR={
+        nc <- min(as.integer(cfg$ncomp),ncol(z_train),nrow(z_train)-1L)
+        train_df <- data.frame(target=y_train,as.data.frame(z_train))
+        pls::plsr(target~.,data=train_df,ncomp=nc,validation="none")
+      })
+  }
+  predict_model_object <- function(algorithm,model,z_test,cfg) {
+    if (algorithm=="PLSR") {
+      # The named columns must match those created from the training matrix.
+      nd <- as.data.frame(z_test)
+      return(as.numeric(stats::predict(model,newdata=nd,
+                               ncomp=min(as.integer(cfg$ncomp),ncol(z_test)))))
+    }
+    as.numeric(stats::predict(model,z_test))
+  }
+  fit_predict <- function(algorithm,cfg,z_train,y_train,z_test,seed) {
+    fit <- fit_model_object(algorithm,cfg,z_train,y_train,seed)
+    predict_model_object(algorithm,fit,z_test,cfg)
+  }
+}
+```
+
+## 04.4 Spatially buffered inner-fold tuning
+
+```{r model-tuning}
+if (!FIGURES_ONLY) {
+  tune_model <- function(algorithm,predictors,P,seed_offset=0L) {
+    seed <- as.integer(P$model_seed+seed_offset)
+    cfgs <- pick_configs(config_space(algorithm,length(predictors),TUNE_BUDGET,seed),
+                         TUNE_BUDGET,seed+11L)
+    inner <- Filter(function(v)isTRUE(v$usable),P$inner)
+    if (!length(inner))stop("Outer fold has no usable inner folds")
+    errs <- vapply(seq_len(nrow(cfgs)),function(i) {
+      ee <- vapply(seq_along(inner),function(j) {
+        g <- inner[[j]]
+        z <- prep_fold(g$train,g$test,predictors)
+        pr <- tryCatch(fit_predict(algorithm,cfgs[i,,drop=FALSE],z$xtr,z$ytr,z$xte,
+                                   seed+100L+j),error=function(e) rep(NA_real_,length(g$test)))
+        if (!all(is.finite(pr))) return(NA_real_)
+        stand_rmse(z$yte,pr,d$Stand[g$test])
+      },numeric(1))
+      if (!any(is.finite(ee))) NA_real_ else mean(ee,na.rm=TRUE)
+    },numeric(1))
+    if (!any(is.finite(errs)))
+      stop("All tuning configurations failed: ",algorithm," fold ",P$fold,
+           ". Inspect package compatibility or data.")
+    i <- which.min(replace(errs,!is.finite(errs),Inf))
+    list(cfg=cfgs[i,,drop=FALSE],inner_RMSE=errs[i],searched=nrow(cfgs))
+  }
+}
+```
+
+# 05. Compare five regression algorithms
+
+## 05.1 Out-of-fold predictions across all three sensor sets
+
+```{r fit-all-algorithms}
+if (!FIGURES_ONLY) {
+  result_list <- list(); tune_list <- list(); selected_configs <- list(); counter <- 0L
+  for (seed in PARTITION_SEEDS) {
+    for (sensor in names(SENSORS)) {
+      predictors <- SENSORS[[sensor]]
+      for (P in PLANS[[as.character(seed)]]) {
+        if (!isTRUE(P$usable)) next
+        for (alg in ALGORITHMS) {
+          offset <- match(sensor,names(SENSORS))*100L+match(alg,ALGORITHMS)*10000L
+          tuned <- tune_model(alg,predictors,P,offset)
+          selected_configs[[paste(seed,sensor,alg,P$fold,sep="|")]] <- tuned$cfg
+          pp <- prep_fold(P$train,P$test,predictors)
+          pr <- fit_predict(alg,tuned$cfg,pp$xtr,pp$ytr,pp$xte,
+                            P$model_seed+offset+999L)
+          if (!all(is.finite(pr)) || length(pr)!=length(P$test))
+            stop("Non-finite outer predictions from ",alg,"/",sensor," seed ",seed)
+          counter <- counter+1L
+          result_list[[counter]] <- data.frame(row_id=P$test,
+            Stand=as.character(d$Stand[P$test]),seed=seed,fold=P$fold,
+            Sensor=sensor,Algorithm=alg,observed=y[P$test],
+            observed_anomaly=pp$yte,predicted_anomaly=pr,
+            predicted_absolute=pr+pp$stand_mean,
+            baseline_stand=pp$stand_mean,baseline_global=pp$global_mean,
+            spatial_block=P$blocks[P$test])
+          tune_list[[counter]] <- data.frame(seed=seed,fold=P$fold,Sensor=sensor,
+            Algorithm=alg,inner_RMSE=tuned$inner_RMSE,n_searched=tuned$searched,
+            config=paste(names(tuned$cfg),signif(as.numeric(unlist(tuned$cfg[1,,drop=FALSE],use.names=FALSE)),4),
+                         sep="=",collapse="; "))
+        }
+      }
+    }
+  }
+  predictions <- dplyr::bind_rows(result_list)
+  tuning_log <- dplyr::bind_rows(tune_list)
+  if (!nrow(predictions))stop("No outer predictions were generated")
+  save_table(tuning_log,"S04_nested_tuning_log")
+  save_table(predictions,"S05_all_sensors_algorithms_out_of_fold")
+  message("Unified predictions: ",nrow(predictions)," assessed sensor/algorithm/pixel rows.")
+}
+```
+
+## 05.2 Summarise algorithms and select the final model
+
+```{r results-algorithms}
+if (!FIGURES_ONLY) {
+  per_algorithm <- predictions |>
+    dplyr::group_by(seed,Sensor,Algorithm) |>
+    dplyr::group_modify(~{
+      a <- score(.x$observed_anomaly,.x$predicted_anomaly)
+      b <- score(.x$observed,.x$predicted_absolute)
+      data.frame(within_R2=a[["R2"]],absolute_R2=b[["R2"]],RMSE=a[["RMSE"]],
+                 n_assessed=nrow(.x))
+    }) |> dplyr::ungroup()
+  tab_alg <- per_algorithm |>
+    dplyr::group_by(Sensor,Algorithm) |>
+    dplyr::summarise(within_R2=mean(within_R2),within_sd=sd(within_R2),
+      absolute_R2=mean(absolute_R2),absolute_sd=sd(absolute_R2),
+      RMSE=mean(RMSE),RMSE_sd=sd(RMSE),.groups="drop")
+  winner <- tab_alg |>
+    dplyr::filter(Sensor=="Fusion") |>
+    dplyr::arrange(dplyr::desc(within_R2))
+  BEST_ALGORITHM <- winner$Algorithm[1]
+  FINAL_ALGORITHM <- if (identical(ALGORITHM_POLICY,"AUTO")) BEST_ALGORITHM else ALGORITHM_POLICY
+  stopifnot(FINAL_ALGORITHM %in% ALGORITHMS)
+  if (!identical(FINAL_ALGORITHM,BEST_ALGORITHM))
+    warning("The reporting algorithm (",FINAL_ALGORITHM,
+      ") is an explicit override of the fused-comparison winner (",BEST_ALGORITHM,").")
+  save_table(tab_alg,"S06_five_algorithm_comparison")
+  save_table(per_algorithm,"S07_algorithms_by_partition")
+  knitr::kable(tab_alg,digits=3)
+}
+```
+
+# 06. Model accuracy and within-stand prioritisation
+
+## 06.1 Absolute and within-stand performance
+
+```{r results-performance}
+if (!FIGURES_ONLY) {
+  pred_final <- predictions[predictions$Algorithm==FINAL_ALGORITHM,,drop=FALSE]
+  per_performance <- pred_final |>
+    dplyr::group_by(seed,Sensor) |>
+    dplyr::group_modify(~{
+      abs <- score(.x$observed,.x$predicted_absolute)
+      an <- score(.x$observed_anomaly,.x$predicted_anomaly)
+      st <- score(.x$observed,.x$baseline_stand)
+      gl <- score(.x$observed,.x$baseline_global)
+      data.frame(absolute_R2=unname(abs[["R2"]]),within_R2=unname(an[["R2"]]),
+       RMSE=unname(abs[["RMSE"]]),MAE=unname(abs[["MAE"]]),Bias=unname(abs[["Bias"]]),
+       stand_R2=unname(st[["R2"]]),stand_RMSE=unname(st[["RMSE"]]),stand_MAE=unname(st[["MAE"]]),
+       global_R2=unname(gl[["R2"]]),global_RMSE=unname(gl[["RMSE"]]),global_MAE=unname(gl[["MAE"]]),
+       coverage=nrow(.x))
+    }) |> dplyr::ungroup()
+  perf_main <- per_performance |>
+    dplyr::group_by(Sensor) |>
+    dplyr::summarise(dplyr::across(c(absolute_R2,within_R2,RMSE,MAE,Bias),
+      list(mean=mean,sd=sd),.names="{.col}_{.fn}"),.groups="drop")
+  perf_main <- perf_main[match(names(SENSORS),perf_main$Sensor),,drop=FALSE]
+  stopifnot(identical(as.character(perf_main$Sensor),names(SENSORS)))
+  # Baselines must come from the same assessed pixels as the selected fused-model predictions.
+  bas <- per_performance[per_performance$Sensor=="Fusion",,drop=FALSE]
+  tab_main_perf <- data.frame(
+    Model=c("Global-mean baseline","Stand-mean baseline",names(SENSORS)),
+    Absolute_R2=c(mean(bas$global_R2),mean(bas$stand_R2),perf_main$absolute_R2_mean),
+    Within_R2=c(NA,NA,perf_main$within_R2_mean),
+    RMSE_pct=c(mean(bas$global_RMSE),mean(bas$stand_RMSE),perf_main$RMSE_mean),
+    MAE_pct=c(mean(bas$global_MAE),mean(bas$stand_MAE),perf_main$MAE_mean))
+  reduction_vs_stand <- 100*(1-
+    tab_main_perf$RMSE_pct[tab_main_perf$Model=="Fusion"]/
+    tab_main_perf$RMSE_pct[tab_main_perf$Model=="Stand-mean baseline"])
+  fmt <- function(means,sds,digits=3)
+    sprintf(paste0("%.",digits,"f (%.",digits,"f)"),means,sds)
+  tab_main_display <- data.frame(
+    Model=tab_main_perf$Model,
+    `Absolute R²`=c(fmt(mean(bas$global_R2),sd(bas$global_R2)),
+      fmt(mean(bas$stand_R2),sd(bas$stand_R2)),
+      fmt(perf_main$absolute_R2_mean,perf_main$absolute_R2_sd)),
+    `Within-stand R²`=c("n/a","n/a",fmt(perf_main$within_R2_mean,perf_main$within_R2_sd)),
+    `RMSE (%)`=c(fmt(mean(bas$global_RMSE),sd(bas$global_RMSE)),
+      fmt(mean(bas$stand_RMSE),sd(bas$stand_RMSE)),
+      fmt(perf_main$RMSE_mean,perf_main$RMSE_sd)),
+    `MAE (%)`=c(fmt(mean(bas$global_MAE),sd(bas$global_MAE)),
+      fmt(mean(bas$stand_MAE),sd(bas$stand_MAE)),
+      fmt(perf_main$MAE_mean,perf_main$MAE_sd)),check.names=FALSE)
+  save_table(tab_main_display,"Main_Table_1_combined_accuracy")
+  save_table(tab_main_perf,"S08a_accuracy_numeric_means")
+  save_table(per_performance,"S08_accuracy_by_partition")
+  knitr::kable(tab_main_display,
+      caption="Main Table 1. Mean (SD) across spatial-block partitions; baseline values use training data only.")
+}
+```
+
+## 06.2 Stand-level prediction error
+
+```{r results-per-stand}
+if (!FIGURES_ONLY) {
+  per_stand <- pred_final[pred_final$Sensor=="Fusion",] |>
+    dplyr::group_by(seed,Stand) |>
+    dplyr::group_modify(~{
+      v <- score(.x$observed,.x$predicted_absolute)
+      b <- score(.x$observed,.x$baseline_stand)
+      data.frame(R2=v[["R2"]],RMSE=v[["RMSE"]],MAE=v[["MAE"]],Bias=v[["Bias"]],
+                 baseline_RMSE=b[["RMSE"]],
+                 reduction_pct=100*(1-v[["RMSE"]]/b[["RMSE"]]))
+    }) |> dplyr::ungroup()
+  save_table(per_stand,"S09_per_stand_by_partition")
+}
+```
+
+## 06.3 Rank the top 20% of pixels within each stand
+
+```{r results-ranking}
+if (!FIGURES_ONLY) {
+  top20 <- function(z,centre=TRUE) {
+    pr <- z$predicted_absolute
+    overall_mean <- mean(pr)
+    if (centre) for (f in unique(z$fold)) {
+      ix <- z$fold==f
+      if (sum(ix)>1)pr[ix] <- pr[ix]-mean(pr[ix])+overall_mean
+    }
+    n <- max(1L,floor(.20*nrow(z)))
+    best <- order(-pr)[seq_len(n)]
+    ref <- order(-z$observed)[seq_len(n)]
+    c(spearman=stats::cor(pr,z$observed,method="spearman"),
+      overlap=100*length(intersect(best,ref))/n)
+  }
+  ranking <- pred_final[pred_final$Sensor=="Fusion",] |>
+    dplyr::group_by(seed,Stand) |>
+    dplyr::group_modify(~{
+      a<-top20(.x,TRUE);b<-top20(.x,FALSE)
+      data.frame(spearman=a[["spearman"]],top20_pct=a[["overlap"]],
+                 uncentred_pct=b[["overlap"]],chance_pct=20)
+    }) |> dplyr::ungroup()
+  tab_stand_results <- per_stand |>
+    dplyr::left_join(ranking,by=c("seed","Stand")) |>
+    dplyr::group_by(Stand) |>
+    dplyr::summarise(dplyr::across(c(RMSE,MAE,Bias,R2,reduction_pct,spearman,top20_pct),
+      list(mean=mean,sd=sd),.names="{.col}_{.fn}"),.groups="drop")
+  tab_stand_display <- data.frame(Stand=tab_stand_results$Stand,
+    `RMSE (%)`=fmt(tab_stand_results$RMSE_mean,tab_stand_results$RMSE_sd,2),
+    `MAE (%)`=fmt(tab_stand_results$MAE_mean,tab_stand_results$MAE_sd,2),
+    `Bias (%)`=fmt(tab_stand_results$Bias_mean,tab_stand_results$Bias_sd,2),
+    `R²`=fmt(tab_stand_results$R2_mean,tab_stand_results$R2_sd),
+    `RMSE reduction (%)`=fmt(tab_stand_results$reduction_pct_mean,
+                               tab_stand_results$reduction_pct_sd,1),
+    `Spearman ρ`=fmt(tab_stand_results$spearman_mean,tab_stand_results$spearman_sd),
+    `Top 20% overlap (%)`=fmt(tab_stand_results$top20_pct_mean,
+                                 tab_stand_results$top20_pct_sd,1),
+    check.names=FALSE)
+  save_table(tab_stand_display,"Main_Table_2_per_stand_and_ranking")
+  save_table(tab_stand_results,"S10a_per_stand_raw_summaries")
+  save_table(ranking,"S10_ranking_by_partition")
+  knitr::kable(tab_stand_display,
+               caption="Main Table 2. Per-stand performance, mean (SD) across partitions.")
+}
+```
+
+# 07. Exclusion-buffer sensitivity
+
+## 07.1 Retune under alternative buffer designs
+
+```{r buffer-sensitivity}
+if (!FIGURES_ONLY) {
+  if (isTRUE(params$run_buffer_sensitivity)) {
+    BUFFER_DESIGNS <- c(list(`Stand-specific 30/30/60 m`=BUFFER),
+      setNames(lapply(c(0,30,50,60,80),function(b)
+        stats::setNames(rep(b,length(STANDS)),STANDS)),
+        paste0("Uniform ",c(0,30,50,60,80)," m")))
+    buffer_results <- list(); count_buffer <- 0L
+    for (design in names(BUFFER_DESIGNS)) for (seed in PARTITION_SEEDS) {
+      modified <- build_plan(seed,buffers=BUFFER_DESIGNS[[design]])
+      preds <- list()
+      offset <- match("Fusion",names(SENSORS))*100L+
+                match(FINAL_ALGORITHM,ALGORITHMS)*10000L
+      for (P in modified) {
+        if (!isTRUE(P$usable))next
+        tuned <- tune_model(FINAL_ALGORITHM,FUSED,P,offset)
+        z <- prep_fold(P$train,P$test,FUSED)
+        pr <- fit_predict(FINAL_ALGORITHM,tuned$cfg,z$xtr,z$ytr,z$xte,
+                          P$model_seed+offset+999L)
+        preds[[length(preds)+1L]] <- data.frame(obs=z$yte,pred=pr)
+      }
+      assessed <- dplyr::bind_rows(preds)
+      m <- if(nrow(assessed)>4)score(assessed$obs,assessed$pred) else
+        c(R2=NA_real_,RMSE=NA_real_,MAE=NA_real_,Bias=NA_real_)
+      count_buffer <- count_buffer+1L
+      buffer_results[[count_buffer]] <- data.frame(Design=design,seed=seed,
+          within_R2=unname(m[["R2"]]),RMSE_pct=unname(m[["RMSE"]]),
+          coverage_pct=100*nrow(assessed)/nrow(d),
+          folds_used=length(preds),folds_possible=N_OUTER)
+    }
+    buffer_raw <- dplyr::bind_rows(buffer_results)
+    buffer_summary <- buffer_raw |>
+      dplyr::group_by(Design) |>
+      dplyr::summarise(within_R2=mean(within_R2,na.rm=TRUE),
+        within_R2_sd=sd(within_R2,na.rm=TRUE),
+        RMSE=mean(RMSE_pct,na.rm=TRUE),coverage=mean(coverage_pct),
+        folds_used=sum(folds_used),folds_possible=sum(folds_possible),.groups="drop")
+  } else {
+    buffer_raw <- data.frame();buffer_summary<-data.frame()
+  }
+  save_table(buffer_raw,"S10b_buffer_sensitivity_raw")
+  save_table(buffer_summary,"S10c_buffer_sensitivity_summary")
+}
+```
+
+# 08. Predictor contributions and fitted responses
+
+## 08.1 Within-stand grouped permutation
+
+```{r importance-helpers}
+if (!FIGURES_ONLY) {
+  permute_test <- function(x_test,selected_columns,test_ids,seed) {
+    set.seed(seed)
+    changed <- x_test
+    for (s in STANDS) {
+      ix <- which(d$Stand[test_ids]==s)
+      if (length(ix)<2L) next
+      # One common row permutation retains within-group covariation.
+      changed[ix,selected_columns] <- x_test[sample(ix),selected_columns,drop=FALSE]
+    }
+    changed
+  }
+}
+```
+
+## 08.2 Grouped and individual permutation importance
+
+```{r importance-compute}
+if (!FIGURES_ONLY) {
+  imp_records <- list(); imp_count <- 0L
+  targets <- c(PRED_GROUPS,setNames(as.list(FUSED),FUSED))
+  for (seed in PARTITION_SEEDS) for (P in PLANS[[as.character(seed)]]) {
+    if (!isTRUE(P$usable)) next
+    cfg <- selected_configs[[paste(seed,"Fusion",FINAL_ALGORITHM,P$fold,sep="|")]]
+    z <- prep_fold(P$train,P$test,FUSED)
+    rng_seed <- P$model_seed+match("Fusion",names(SENSORS))*100L+
+      match(FINAL_ALGORITHM,ALGORITHMS)*10000L+999L
+    # Refit with exactly the hyperparameters and seed of the evaluated outer model.
+    fitted <- fit_model_object(FINAL_ALGORITHM,cfg,z$xtr,z$ytr,rng_seed)
+    predict_selected_model <- function(xx) predict_model_object(FINAL_ALGORITHM,fitted,xx,cfg)
+    base_pred <- predict_selected_model(z$xte)
+    baseline <- sqrt(mean((z$yte-base_pred)^2))
+    for (target in names(targets)) {
+      cols <- match(targets[[target]],FUSED)
+      n_reps <- if (target %in% names(PRED_GROUPS)) N_IMPORTANCE else
+        max(5L,as.integer(N_IMPORTANCE/2L))
+      deltas <- vapply(seq_len(n_reps),function(r) {
+        altered <- permute_test(z$xte,cols,P$test,
+                                P$model_seed+100000L+match(target,names(targets))*100L+r)
+        # The fitted model is NOT refitted when permutation importance is computed.
+        model_pred <- predict_selected_model(altered)
+        sqrt(mean((z$yte-model_pred)^2))-baseline
+      },numeric(1))
+      imp_count <- imp_count+1L
+      imp_records[[imp_count]] <- data.frame(seed=seed,fold=P$fold,
+        Type=if(target %in% names(PRED_GROUPS)) "Group" else "Individual",
+        Variable=target,n_predictors=length(cols),dRMSE_pp=mean(deltas),
+        perm_sd=stats::sd(deltas),n_permutations=n_reps)
+    }
+  }
+  importance_raw <- dplyr::bind_rows(imp_records)
+  importance_summary <- importance_raw |>
+    dplyr::group_by(Type,Variable,n_predictors) |>
+    dplyr::summarise(mean_dRMSE=mean(dRMSE_pp),sd_dRMSE=sd(dRMSE_pp),
+      positive_pct=100*mean(dRMSE_pp>0),n_fold_summaries=dplyr::n(),.groups="drop")
+  save_table(importance_raw,"S11_importance_by_outer_fold")
+  save_table(importance_summary,"S12_importance_summary")
+}
+```
+
+
+## 08.3 First-order ALE of selected fused XGBoost predictors
+
+```{r ale-compute}
+if (!FIGURES_ONLY) {
+  ale_curves <- data.frame(); ale_summary <- data.frame()
+  if (identical(FINAL_ALGORITHM, "XGBoost")) {
+    ALE_FEATURES <- c("GNDVI", "VV_dB", "MSI")
+    ALE_BINS <- 10L
+
+    # The main modelling dataset is immutable throughout this Rmd.
+    ale_data <- d
+    ale_y <- as.numeric(d$Herbivory)
+    if (!all(ALE_FEATURES %in% FUSED)) stop("ALE predictor missing from the fused model")
+
+    # 2. Duplicate the ORIGINAL training-only stand centring and scaling.
+    ale_prepare <- function(train, test) {
+      xx <- as.matrix(ale_data[, FUSED, drop=FALSE])
+      means_y <- tapply(ale_y[train], as.character(ale_data$Stand[train]), mean)
+      means_x <- sapply(FUSED, function(v)
+        tapply(ale_data[[v]][train],
+               as.character(ale_data$Stand[train]), mean))
+      means_x <- as.matrix(means_x)
+      colnames(means_x) <- FUSED
+
+      centre_x <- function(ix) {
+        out <- xx[ix, , drop=FALSE]
+        ss <- as.character(ale_data$Stand[ix])
+        for (s in unique(ss)) {
+          out[ss == s, ] <- sweep(out[ss == s, , drop=FALSE],
+                                 2, means_x[s, ], "-")
+        }
+        out
+      }
+      xtr_dev <- centre_x(train)
+      xte_dev <- centre_x(test)
+      mu <- colMeans(xtr_dev)
+      sigma <- apply(xtr_dev, 2, stats::sd)
+      sigma[!is.finite(sigma) | sigma < 1e-8] <- 1
+      scale_x <- function(z) sweep(sweep(z, 2, mu, "-"), 2, sigma, "/")
+      list(xtr=scale_x(xtr_dev), xte=scale_x(xte_dev),
+           xte_dev=xte_dev,
+           ytr=ale_y[train] - as.numeric(means_y[
+             as.character(ale_data$Stand[train])]),
+           mu=mu, sigma=sigma)
+    }
+
+    # 3. Refit the SAME final XGBoost model with saved fold-specific settings.
+    ale_fit_xgb <- function(cfg, z, model_seed) {
+      set.seed(as.integer(model_seed))
+      xgboost::xgb.train(
+        params=list(objective="reg:squarederror",
+          max_depth=as.integer(cfg$max_depth), eta=cfg$eta,
+          min_child_weight=cfg$min_child_weight,
+          subsample=cfg$subsample, colsample_bytree=cfg$colsample_bytree,
+          nthread=1),
+        data=xgboost::xgb.DMatrix(data=z$xtr, label=z$ytr),
+        nrounds=as.integer(cfg$nrounds), verbose=0)
+    }
+
+    # 4. Compute first-order ALE from the observed, stand-centred test predictors.
+    ale_one <- function(fit, z, feature, seed, fold) {
+      j <- match(feature, FUSED)
+      x <- as.numeric(z$xte_dev[, j])   # original units, relative to stand mean
+      edges <- unique(as.numeric(stats::quantile(x,
+        probs=seq(0, 1, length.out=ALE_BINS + 1L), na.rm=TRUE)))
+      if (length(edges) < 4L) return(NULL)
+
+      bin <- cut(x, breaks=edges, labels=FALSE, include.lowest=TRUE)
+      nbin <- length(edges) - 1L
+      effect <- rep(0, nbin)
+      count <- integer(nbin)
+      location <- rep(NA_real_, nbin)
+
+      for (k in seq_len(nbin)) {
+        ids <- which(bin == k)
+        count[k] <- length(ids)
+        if (!length(ids)) next
+        lo <- z$xte[ids, , drop=FALSE]
+        hi <- lo
+        lo[, j] <- (edges[k]   - z$mu[j]) / z$sigma[j]
+        hi[, j] <- (edges[k+1] - z$mu[j]) / z$sigma[j]
+        effect[k] <- mean(as.numeric(stats::predict(fit, hi)) -
+                          as.numeric(stats::predict(fit, lo)))
+        location[k] <- mean(x[ids])
+      }
+
+      # Integrate bin-wise effects and centre using the observed pixel counts.
+      ale <- cumsum(effect) - effect / 2
+      keep <- count > 0L
+      ale <- ale - stats::weighted.mean(ale[keep], count[keep])
+      data.frame(Variable=feature, seed=seed, fold=fold,
+                 curve_id=paste(seed, fold, sep="_"),
+                 x=location[keep], ALE_pp=ale[keep], n_pixels=count[keep])
+    }
+
+    # 5. Apply ALE separately to each spatially withheld outer fold.
+    ale_list <- list()
+    idx <- 0L
+    for (seed in PARTITION_SEEDS) {
+      for (P in PLANS[[as.character(seed)]]) {
+        if (!isTRUE(P$usable)) next
+        key <- paste(seed, "Fusion", FINAL_ALGORITHM, P$fold, sep="|")
+        cfg <- selected_configs[[key]]
+        if (is.null(cfg)) stop("Missing saved hyperparameters for ", key)
+        z <- ale_prepare(P$train, P$test)
+        offset <- match("Fusion", names(SENSORS)) * 100L +
+                  match(FINAL_ALGORITHM, ALGORITHMS) * 10000L
+        fit <- ale_fit_xgb(cfg, z, P$model_seed + offset + 999L)
+        for (feature in ALE_FEATURES) {
+          tmp <- ale_one(fit, z, feature, seed, P$fold)
+          if (!is.null(tmp)) {
+            idx <- idx + 1L
+            ale_list[[idx]] <- tmp
+          }
+        }
+      }
+    }
+    if (!length(ale_list)) stop("No ALE curves could be computed.")
+    ale_curves <- dplyr::bind_rows(ale_list)
+
+    # 6. Summarise curves only where there is sufficient common support.
+    ale_summarise <- function(z) {
+      grid <- seq(stats::quantile(z$x, 0.05),
+                  stats::quantile(z$x, 0.95), length.out=100L)
+      by_fold <- split(z, z$curve_id)
+      vals <- vapply(by_fold, function(a) {
+        a <- a[order(a$x), , drop=FALSE]
+        stats::approx(a$x, a$ALE_pp, xout=grid,
+                      rule=1, ties=mean)$y
+      }, numeric(length(grid)))
+      if (is.null(dim(vals))) vals <- matrix(vals, ncol=1L)
+      n <- rowSums(is.finite(vals))
+      keep <- n >= max(3L, ceiling(0.4*ncol(vals)))
+      if (!any(keep)) return(NULL)
+      vals <- vals[keep, , drop=FALSE]
+      data.frame(Variable=z$Variable[1], x=grid[keep],
+                 median=apply(vals, 1, median, na.rm=TRUE),
+                 q25=apply(vals, 1, stats::quantile, probs=.25, na.rm=TRUE),
+                 q75=apply(vals, 1, stats::quantile, probs=.75, na.rm=TRUE),
+                 n_curves=n[keep])
+    }
+
+    ale_summary <- dplyr::bind_rows(lapply(
+      split(ale_curves, ale_curves$Variable), ale_summarise))
+    if (!nrow(ale_summary)) stop("Insufficient common support to summarise ALE.")
+
+    labs_ale <- c(GNDVI="GNDVI", VV_dB="VV backscatter (dB)", MSI="MSI")
+    panel_order <- unname(labs_ale[ALE_FEATURES])
+    ale_curves$Panel <- factor(labs_ale[ale_curves$Variable], levels=panel_order)
+    ale_summary$Panel <- factor(labs_ale[ale_summary$Variable], levels=panel_order)
+    save_table(ale_curves, "T08a_ALE_outer_fold_curves")
+    save_table(ale_summary, "T08b_ALE_curve_summary")
+  } else message("ALE skipped: final algorithm is not XGBoost")
+}
+```
+
+# 09. Residual spatial autocorrelation
+
+```{r residual-moran}
+if (!FIGURES_ONLY) {
+  primary <- pred_final[pred_final$Sensor=="Fusion"&pred_final$seed==PRIMARY_SEED,]
+  if (!nrow(primary)) stop("No primary-seed predictions available for residuals and uncertainty")
+  moran_test <- function(v,xy,radius,seed) {
+    neighbours <- spdep::dnearneigh(xy,0,radius)
+    if (sum(spdep::card(neighbours))==0)return(c(I=NA_real_,p=NA_real_))
+    weights <- spdep::nb2listw(neighbours,style="W",zero.policy=TRUE)
+    set.seed(seed)
+    tt <- spdep::moran.mc(v,weights,nsim=N_MORAN,zero.policy=TRUE)
+    c(I=unname(tt$statistic),p=tt$p.value)
+  }
+  moran <- do.call(rbind,lapply(STANDS,function(s) {
+    z <- primary[primary$Stand==s,];xy <- coords[z$row_id,,drop=FALSE]
+    r <- moran_test(z$observed-z$predicted_absolute,xy,BUFFER[[s]],PRIMARY_SEED)
+    # Full-stand centring is used descriptively for response Moran's I only.
+    v <- z$observed-mean(z$observed)
+    prior <- moran_test(v,xy,BUFFER[[s]],PRIMARY_SEED+1L)
+    data.frame(Stand=s,I_response=prior[["I"]],I_residual=r[["I"]],
+               p_raw=r[["p"]],neighbourhood_m=BUFFER[[s]],n=nrow(z))
+  }))
+  moran$p_holm <- stats::p.adjust(moran$p_raw,method="holm")
+  save_table(moran,"S13_residual_spatial_autocorrelation")
+  knitr::kable(moran,digits=3)
+}
+```
+
+# 10. Exploratory hierarchical resampling
+
+```{r uncertainty-bootstrap}
+if (!FIGURES_ONLY) {
+  abs_r2_by_partition <- pred_final[pred_final$Sensor=="Fusion",] |>
+    dplyr::group_by(seed) |>
+    dplyr::summarise(R2=unname(score(observed,predicted_absolute)[["R2"]]),.groups="drop")
+  set.seed(2026)
+  sampled_r2 <- vapply(seq_len(N_BOOT),function(k) {
+    stand_draws <- sample(STANDS,length(STANDS),replace=TRUE)
+    ix <- unlist(lapply(stand_draws,function(s) {
+      bs <- unique(primary$spatial_block[primary$Stand==s])
+      chosen <- sample(bs,length(bs),replace=TRUE)
+      unlist(lapply(chosen,function(b)which(primary$spatial_block==b)))
+    }),use.names=FALSE)
+    score(primary$observed[ix],primary$predicted_absolute[ix])[["R2"]]
+  },numeric(1))
+  valid_boot <- sampled_r2[is.finite(sampled_r2)]
+  if (length(valid_boot)<.95*N_BOOT)
+    warning("Several hierarchical bootstrap resamples have undefined R2; inspect response variation")
+  uncertainty_q <- stats::quantile(valid_boot,c(.025,.5,.975),na.rm=TRUE)
+  tab_unc <- data.frame(Quantity=c("Absolute R2 by spatial partition",
+                                    "Hierarchical resampling, fixed predictions"),
+    mean_or_median=c(mean(abs_r2_by_partition$R2),unname(uncertainty_q[2])),
+    lower=c(min(abs_r2_by_partition$R2),unname(uncertainty_q[1])),
+    upper=c(max(abs_r2_by_partition$R2),unname(uncertainty_q[3])),
+    n=c(nrow(abs_r2_by_partition),length(valid_boot)))
+  save_table(tab_unc,"S14_uncertainty_summary")
+  save_table(data.frame(R2=valid_boot),"S15_hierarchical_bootstrap_draws")
+  knitr::kable(tab_unc,digits=3)
+}
+```
+
+# 11. Leave-one-stand-out transfer
+
+## 11.1 Absolute-response preparation without withheld-stand calibration
+
+```{r transfer-preparation}
+if (!FIGURES_ONLY) {
+  prep_absolute <- function(train,test,predictors) {
+    xx <- as.matrix(d[,predictors,drop=FALSE]);xtr <- xx[train,,drop=FALSE]
+    mu <- colMeans(xtr);ss <- apply(xtr,2,stats::sd)
+    ss[!is.finite(ss)|ss<1e-8]<-1
+    normalise <- function(z)sweep(sweep(z,2,mu,"-"),2,ss,"/")
+    list(xtr=normalise(xtr),xte=normalise(xx[test,,drop=FALSE]),
+         ytr=y[train],yte=y[test])
+  }
+  make_transfer_inner <- function(train,withheld) {
+    blocks <- make_blocks(PRIMARY_SEED)
+    remain <- setdiff(STANDS,withheld)
+    set.seed(PRIMARY_SEED+100L)
+    inner_ids <- setNames(rep(NA_integer_,length(unique(blocks[train]))),
+                          as.character(unique(blocks[train])))
+    for (s in remain) {
+      b <- sample(unique(blocks[train][d$Stand[train]==s]))
+      inner_ids[as.character(b)] <- rep(seq_len(N_INNER),length.out=length(b))
+    }
+    lapply(seq_len(N_INNER),function(k) {
+      te <- train[inner_ids[as.character(blocks[train])]==k]
+      tr <- exclude_buffer(te,setdiff(train,te))
+      list(train=tr,test=te,usable=length(te)>=10 &&
+          feasible(tr,blocks,remain,MIN_INNER_PX,MIN_INNER_BLOCKS))
+    })
+  }
+}
+```
+
+## 11.2 Nested tuning for independent-stand prediction
+
+```{r transfer-tuning}
+if (!FIGURES_ONLY) {
+  tune_transfer <- function(train,withheld,predictors) {
+    inner <- Filter(function(x)isTRUE(x$usable),make_transfer_inner(train,withheld))
+    if (length(inner)<2L)stop("Fewer than two transfer inner folds for ",withheld)
+    cfgs <- pick_configs(config_space(FINAL_ALGORITHM,length(predictors),
+                                     TUNE_BUDGET,PRIMARY_SEED+match(withheld,STANDS)),
+                         TUNE_BUDGET,PRIMARY_SEED+match(withheld,STANDS)+1L)
+    errors <- vapply(seq_len(nrow(cfgs)),function(i) {
+      e <- vapply(seq_along(inner),function(j) {
+        fold <- inner[[j]]
+        p <- prep_absolute(fold$train,fold$test,predictors)
+        pred <- tryCatch(fit_predict(FINAL_ALGORITHM,cfgs[i,,drop=FALSE],
+                      p$xtr,p$ytr,p$xte,PRIMARY_SEED+i*100L+j),
+                      error=function(e) rep(NA_real_,length(fold$test)))
+        if (any(!is.finite(pred))) return(NA_real_)
+        stand_rmse(p$yte,pred,d$Stand[fold$test])
+      },numeric(1))
+      if (!any(is.finite(e))) NA_real_ else mean(e,na.rm=TRUE)
+    },numeric(1))
+    if (!any(is.finite(errors)))stop("Transfer tuning failed for ",withheld)
+    cfgs[which.min(replace(errors,!is.finite(errors),Inf)),,drop=FALSE]
+  }
+}
+```
+
+## 11.3 Withheld-stand accuracy and descriptive novelty
+
+```{r transfer-evaluation}
+if (!FIGURES_ONLY) {
+  transfers <- do.call(rbind,lapply(STANDS,function(withheld) {
+    te <- which(d$Stand==withheld);tr <- which(d$Stand!=withheld)
+    cfg <- tune_transfer(tr,withheld,FUSED)
+    p <- prep_absolute(tr,te,FUSED)
+    predicted <- fit_predict(FINAL_ALGORITHM,cfg,p$xtr,p$ytr,p$xte,
+                             PRIMARY_SEED+match(withheld,STANDS)*300L)
+    baseline <- rep(mean(y[tr]),length(te))
+    m <- score(y[te],predicted);b <- score(y[te],baseline)
+    # Descriptive novelty: PCA built on training pixels only, never on withheld pixels.
+    pca <- stats::prcomp(p$xtr,center=FALSE,scale.=FALSE)
+    positive <- sum(pca$sdev>1e-8)
+    k <- min(positive,which(cumsum(pca$sdev^2)/sum(pca$sdev^2)>=.95)[1])
+    trPC <- stats::predict(pca,p$xtr)[,seq_len(k),drop=FALSE]
+    tePC <- stats::predict(pca,p$xte)[,seq_len(k),drop=FALSE]
+    sdPC <- apply(trPC,2,stats::sd);sdPC[sdPC<1e-8]<-1
+    distPC <- function(z)sqrt(rowSums(sweep(z,2,sdPC,"/")^2))
+    data.frame(Withheld=withheld,RMSE=m[["RMSE"]],MAE=m[["MAE"]],
+      Baseline_RMSE=b[["RMSE"]],
+      Relative_RMSE_change_pct=100*(m[["RMSE"]]/b[["RMSE"]]-1),
+      Outside_response_range_pct=100*mean(y[te]<min(y[tr])|y[te]>max(y[tr])),
+      Novel_PCA_pct=100*mean(distPC(tePC)>stats::quantile(distPC(trPC),.95)),
+      n=nrow(p$xte))
+  }))
+  save_table(transfers,"Main_Table_3_leave_one_stand_out")
+  knitr::kable(transfers,digits=2,
+               caption="Positive relative RMSE change means the fitted model is WORSE than the training-only global-mean baseline")
+}
+```
+
+# 12. Audit and save a complete analysis state
+
+## 12.1 Verify predictions and input provenance
+
+```{r audit-results}
+if (!FIGURES_ONLY) {
+  # For any pixel, residuals on the anomaly and absolute scales must agree exactly.
+  residual_difference <- with(pred_final,abs((observed-predicted_absolute)-
+                    (observed_anomaly-predicted_anomaly)))
+  stopifnot("Residuals must match on both response scales"=
+              max(residual_difference,na.rm=TRUE)<1e-7)
+  stopifnot("Reference variance must sum correctly"=
+             abs(sum(tab_variance$percent_of_total)-100)<1e-7)
+  required_pairs <- rbind(
+    expand.grid(seed=PARTITION_SEEDS,Sensor="Fusion",Algorithm=ALGORITHMS,
+                stringsAsFactors=FALSE),
+    expand.grid(seed=PARTITION_SEEDS,Sensor=c("Sentinel-1","Sentinel-2"),
+                Algorithm=FINAL_ALGORITHM,stringsAsFactors=FALSE))
+  have_pairs <- unique(predictions[c("seed","Sensor","Algorithm")])
+  if (nrow(merge(required_pairs,have_pairs,by=c("seed","Sensor","Algorithm"))) != nrow(required_pairs))
+    stop("Some seed, sensor, algorithm combinations have no predictions")
+  if (any(tab_stands$max>=75))message("Severe-reference pixels present: review class balance")
+  if (all(tab_stands$max<75))message("No severe herbivory pixels: no generalisation to >=75%")
+  if (!all(tab_folds$usable))
+    warning("Some outer folds were excluded: see fold coverage and assess effect on comparisons")
+  aud <- data.frame(Check=c("Input MD5","Final model","Selected best algorithm",
+    "Primary seed","Fused pixels","Between-stand variation (%)","Within-stand variation (%)",
+    "Fusion relative RMSE reduction vs stand mean (%)"),
+    Value=c(unname(tools::md5sum(DATA_FILE)),FINAL_ALGORITHM,BEST_ALGORITHM,
+       PRIMARY_SEED,nrow(d),round(tab_variance$percent_of_total[1],3),
+       round(tab_variance$percent_of_total[2],3),round(reduction_vs_stand,2)))
+  stopifnot("ARI comparison table missing"=nrow(ari_pairs)==3*choose(length(PARTITION_SEEDS),2),
+            "Expected within-stand predictor set"=length(FUSED)==12L)
+  if (isTRUE(params$run_buffer_sensitivity) && !nrow(buffer_summary))
+    stop("Buffer sensitivity was enabled but no results were recorded")
+  save_table(aud,"S16_analysis_audit")
+}
+```
+
+## 12.2 Cache results for figure-only mode
+
+```{r state-save}
+if (!FIGURES_ONLY) {
+  cache_vars <- c("d","STANDS","S1","S2","FUSED","SENSORS","PRED_GROUPS","coords","y",
+    "PLANS","tab_stands","tab_variance","tab_folds","ALGORITHMS","predictions",
+    "selected_configs","tuning_log","per_algorithm","tab_alg","BEST_ALGORITHM",
+    "FINAL_ALGORITHM",
+    "pred_final","per_performance","tab_main_perf","tab_main_display","per_stand","ranking",
+    "tab_stand_results","tab_stand_display","importance_raw","importance_summary","primary","moran",
+    "abs_r2_by_partition","valid_boot","uncertainty_q","tab_unc","transfers",
+    "map_data","map_fold_number","corr_matrix","tab_corr_predictors","tab_variogram",
+    "buffer_raw","buffer_summary","ari_pairs","ari_summary",
+    "ale_curves","ale_summary")
+  not_found <- setdiff(cache_vars,ls())
+  if (length(not_found))stop("Analysis state is incomplete: ",paste(not_found,collapse=", "))
+  state <- list(input_md5=unname(tools::md5sum(DATA_FILE)),run_label=RUN_LABEL,
+    design_key=DESIGN_KEY,saved_at=Sys.time(),objects=mget(cache_vars,inherits=TRUE))
+  saveRDS(state,STATE_PATH,compress="xz")
+  saveRDS(predictions, file.path(PRED_DIR,"all_out_of_fold_predictions.rds"))
+  writeLines(capture.output(utils::sessionInfo()),file.path(OUTPUT_DIR,"sessionInfo.txt"))
+  cat("Saved full analysis state to: ",STATE_PATH,"\n")
+}
+```
+
+# 13. Figures: one version per output
+
+The main and supplementary figure stems below are ordered independently of
+analysis-table filenames (`S01`–`S16`). Map **Figure S5.1–S5.8** to the
+supplementary manuscript sequence. Figures are recreated from cached objects
+when `mode: "figures"`; the model and ALE calculations are not rerun.
+
+## 13.1 Main manuscript figures
+
+### 13.1.1 Reference herbivory maps
+
+```{r figure-herbivorymap, fig.width=11.8, fig.height=4.6}
+if (want("herbivorymap")) {
+  plot_maps <- lapply(STANDS,function(site) {
+    z <- d[d$Stand==site,]
+    z$x <- z$Longitude-min(z$Longitude)
+    z$yy <- z$Latitude-min(z$Latitude)
+    ggplot2::ggplot(z,ggplot2::aes(x,yy,fill=Herbivory))+
+      ggplot2::geom_tile(width=10,height=10)+ggplot2::coord_equal()+
+      ggplot2::scale_fill_viridis_c(option="D",limits=c(0,100),
+                          name="Herbivory (%)",oob=scales::squish)+
+      ggplot2::labs(title=site,x="Local easting (m)",y="Local northing (m)")+
+      ggplot2::theme(plot.title=ggplot2::element_text(face="bold",size=11),
+                     legend.position="bottom")
+  })
+  # Set each ggplot theme before combining: avoids patchwork & theme errors.
+  plot_maps <- lapply(plot_maps, function(q) {
+    q + ggplot2::theme(legend.position="bottom")
+  })
+  p <- patchwork::wrap_plots(plot_maps,ncol=3,guides="collect")
+  save_figure(p,"Main_01_UAV_LiDAR_herbivory_maps","main",11.8,4.6)
+}
+```
+
+### 13.1.2 Five-algorithm comparison
+
+```{r figure-algorithm, fig.width=12.5, fig.height=5.0}
+if (want("algorithm")) {
+  algorithm_order <- c("PLSR", "SVR", "ANN", "RF", "XGBoost")
+  sensor_order <- c("Sentinel-1", "Sentinel-2", "Fusion")
+  z <- per_algorithm
+  z$Algorithm <- factor(z$Algorithm, levels=algorithm_order)
+  z$Sensor <- factor(z$Sensor, levels=sensor_order)
+  cols <- c("Sentinel-1"="#8C8C8C", "Sentinel-2"="#4C9F70", Fusion="#2B5FA8")
+  alg_panel <- function(metric, label, tag, yrange=NULL) {
+    s <- z |>
+      dplyr::group_by(Sensor, Algorithm) |>
+      dplyr::summarise(mean=mean(.data[[metric]]), sd=stats::sd(.data[[metric]]),
+                       .groups="drop")
+    pd <- ggplot2::position_dodge(width=.75)
+    p <- ggplot2::ggplot(s, ggplot2::aes(Algorithm, mean, fill=Sensor)) +
+      ggplot2::geom_col(position=pd, width=.7, alpha=.85) +
+      ggplot2::geom_errorbar(ggplot2::aes(ymin=mean-sd, ymax=mean+sd),
+                             position=pd, width=.2, linewidth=.45) +
+      ggplot2::geom_point(data=z,
+        mapping=ggplot2::aes(x=Algorithm, y=.data[[metric]], fill=Sensor),
+        position=ggplot2::position_jitterdodge(jitter.width=.09,
+                    dodge.width=.75, seed=1), inherit.aes=FALSE,
+        size=.75, shape=21, stroke=0, colour="#444444", alpha=.35,
+        show.legend=FALSE) +
+      ggplot2::scale_fill_manual(values=cols, drop=FALSE) +
+      ggplot2::labs(x=NULL,y=label,tag=tag) + publication_theme() +
+      ggplot2::theme(axis.text.x=ggplot2::element_text(angle=32,hjust=1))
+    if (!is.null(yrange)) p <- p + ggplot2::coord_cartesian(ylim=yrange)
+    p
+  }
+  p1 <- alg_panel("within_R2", "Within-stand R²", "a)")
+  p2 <- alg_panel("RMSE", "RMSE (percentage points)", "b)") +
+    ggplot2::theme(legend.position="none")
+  p <- p1 | p2
+  save_figure(p,"Main_02_algorithm_comparison","main",12.5,5)
+}
+```
+
+### 13.1.3 Grouped and individual permutation importance
+
+```{r figure-importance, fig.width=12.2, fig.height=6.0}
+if (want("importance")) {
+  g <- importance_summary[importance_summary$Type=="Group",]
+  g$Label <- factor(paste0(g$Variable," (n = ",g$n_predictors,")"),
+                    levels=paste0(g$Variable[order(g$mean_dRMSE)]," (n = ",g$n_predictors[order(g$mean_dRMSE)],")"))
+  a <- ggplot2::ggplot(g,ggplot2::aes(Label,mean_dRMSE,colour=Variable))+
+    ggplot2::geom_hline(yintercept=0,linewidth=.35,colour="#333333")+
+    ggplot2::geom_errorbar(ggplot2::aes(ymin=mean_dRMSE-sd_dRMSE,
+                                        ymax=mean_dRMSE+sd_dRMSE),
+                           width=0,linewidth=.7,show.legend=FALSE)+
+    ggplot2::geom_point(size=3.1,show.legend=FALSE)+
+    ggplot2::coord_flip()+
+    ggplot2::scale_colour_manual(values=GROUP_COL,guide="none")+
+    ggplot2::labs(x=NULL,y=expression(Delta*"RMSE (percentage points)"))+
+    ggplot2::theme(panel.grid.major.y=ggplot2::element_blank(),
+                   axis.text.y=ggplot2::element_text(size=10))
+
+  v <- importance_summary[importance_summary$Type=="Individual",]
+  v$Group <- vapply(v$Variable,function(name)
+    names(Filter(function(x)name %in% x,PRED_GROUPS))[1],character(1))
+  v$Variable <- factor(v$Variable, levels=v$Variable[order(v$mean_dRMSE)])
+  b <- ggplot2::ggplot(v,ggplot2::aes(Variable,mean_dRMSE,colour=Group))+
+    ggplot2::geom_hline(yintercept=0,linewidth=.35,colour="#333333")+
+    ggplot2::geom_errorbar(ggplot2::aes(ymin=mean_dRMSE-sd_dRMSE,
+                                        ymax=mean_dRMSE+sd_dRMSE),
+                           width=0,linewidth=.7)+
+    ggplot2::geom_point(size=3.0)+
+    ggplot2::coord_flip()+
+    ggplot2::scale_colour_manual(values=GROUP_COL,
+                                 breaks=c("Canopy greenness","Canopy moisture","S1 backscatter","S1 ratios/indices"))+
+    ggplot2::labs(x=NULL,y=expression(Delta*"RMSE (percentage points)"))+
+    ggplot2::theme(panel.grid.major.y=ggplot2::element_blank(),
+                   axis.text.y=ggplot2::element_text(size=9),
+                   legend.position="bottom")
+
+  plot <- (a | b) +
+    patchwork::plot_layout(widths=c(1.0,1.15),guides="collect") +
+    patchwork::plot_annotation(
+      tag_levels="a", tag_suffix=")",
+      theme=ggplot2::theme(plot.tag=ggplot2::element_text(face="bold",size=14,colour="#111111"))
+    )
+  save_figure(plot,"Main_03_permutation_importance","main",12.2,6.0)
+}
+```
+
+### 13.1.4 Exploratory fixed-prediction bootstrap
+
+```{r figure-uncertainty, fig.width=7.5, fig.height=4.4}
+if (want("uncertainty")) {
+  z <- data.frame(R2=valid_boot)
+  p <- ggplot2::ggplot(z,ggplot2::aes(R2))+
+    ggplot2::geom_histogram(bins=45,fill="#5187B6",colour="white",linewidth=.18)+
+    ggplot2::geom_vline(xintercept=unname(uncertainty_q[c(1,3)]),
+                        colour="#D55E00",linetype="dashed",linewidth=.75)+
+    ggplot2::geom_vline(xintercept=0,colour="#333333",linetype="dotted",linewidth=.8)+
+    ggplot2::labs(x=expression("Absolute"~R^2~"(fixed predictions)"),
+                  y="Number of resamples")
+  save_figure(p,"Main_04_exploratory_uncertainty","main",7.5,4.4)
+}
+```
+
+## 13.2 Supplementary figures S5.1–S5.8
+
+### 13.2.1 S5.1 Spatial blocks and representative train/test split
+
+```{r figure-blocks, fig.width=9.3, fig.height=7.4, message=FALSE, warning=FALSE}
+# Final 2 × 3 spatial-block design (six block panels and representative split).
+# Relies only on cached map_data; never modifies model observations.
+
+if (want("blocks")) {
+
+  # map_data is generated by spatial-primary-map-data in a full run
+  # and restored from analysis_state.rds in figures-only mode.
+  if (!exists("map_data") || !is.data.frame(map_data)) {
+    stop("map_data not found. Knit the complete Rmd (or load ",
+         "analysis_state.rds using the existing state-load chunk) ",
+         "before running figure-blocks.")
+  }
+
+  required <- c("Stand", "x", "y", "block_local", "status")
+  missing <- setdiff(required, names(map_data))
+  if (length(missing)) {
+    stop("map_data is missing: ", paste(missing, collapse = ", "),
+         ". Rerun spatial-primary-map-data.")
+  }
+
+  # Work on a copy; never overwrite the modelling dataset d or map_data.
+  map_plot <- map_data[, required, drop = FALSE]
+  map_plot$Stand <- factor(as.character(map_plot$Stand),
+                           levels = c("Martin", "Lawson", "Dillon"))
+  map_plot$block_local <- factor(as.character(map_plot$block_local),
+                                 levels = as.character(1:6))
+  map_plot$status <- factor(as.character(map_plot$status),
+                            levels = c("Train", "Test", "Excluded by buffer"))
+  stopifnot(!anyNA(map_plot[, c("Stand", "x", "y",
+                                 "block_local", "status")]))
+  stand_order <- c("Martin", "Lawson", "Dillon")
+
+  # Subdued block colours: block numbers, not colour, are the key.
+  block_colours <- c(
+    "1" = "#657C89", "2" = "#B9C4CA", "3" = "#8398A4",
+    "4" = "#D9E0E3", "5" = "#9BAEB6", "6" = "#C8D2D6"
+  )
+  split_colours <- c(
+    "Train" = "#397FA3", "Test" = "#E49A00",
+    "Excluded by buffer" = "#e41a1c"
+  )
+
+  # Put block numbers on the *actual* observed pixel closest
+  # to each block's centroid (no labels floating off the stand).
+  block_labels <- dplyr::bind_rows(
+    lapply(split(map_plot,
+                 interaction(map_plot$Stand, map_plot$block_local,
+                             drop = TRUE)), function(z) {
+      midx <- mean(z$x)
+      midy <- mean(z$y)
+      z[which.min((z$x - midx)^2 + (z$y - midy)^2),
+        , drop = FALSE]
+    })
+  )
+
+  map_theme <- ggplot2::theme_classic(base_size = 9) +
+    ggplot2::theme(
+      panel.grid = ggplot2::element_blank(),
+      axis.text = ggplot2::element_text(size = 8, colour = "#303030"),
+      axis.title = ggplot2::element_text(size = 9.2),
+      axis.ticks.length = grid::unit(1.3, "mm"),
+      plot.tag = ggplot2::element_text(
+        face = "bold", size = 14, colour = "#161616"
+      ),
+      plot.tag.position = c(0.012, 0.99),
+      plot.margin = ggplot2::margin(4, 3, 3, 3),
+      legend.position = "bottom",
+      legend.title = ggplot2::element_blank(),
+      legend.text = ggplot2::element_text(size = 9),
+      legend.key.height = grid::unit(3.3, "mm"),
+      legend.key.width = grid::unit(4, "mm")
+    )
+
+  make_map_panel <- function(site, row, letter) {
+    z <- map_plot[map_plot$Stand == site, , drop = FALSE]
+
+    p <- ggplot2::ggplot(z, ggplot2::aes(x = x, y = y))
+
+    if (row == "blocks") {
+      labs_here <- block_labels[
+        as.character(block_labels$Stand) == site, , drop = FALSE
+      ]
+      p <- p +
+        ggplot2::geom_tile(
+          ggplot2::aes(fill = block_local),
+          width = 10, height = 10
+        ) +
+        ggplot2::geom_label(
+          data = labs_here,
+          ggplot2::aes(label = block_local),
+          fill = "white", colour = "#202020", fontface = "bold",
+          size = 3.0, label.size = 0,
+          label.padding = grid::unit(0.10, "lines"),
+          show.legend = FALSE
+        ) +
+        ggplot2::scale_fill_manual(
+          values = block_colours, drop = FALSE, guide = "none"
+        )
+    } else {
+      p <- p +
+        ggplot2::geom_tile(
+          ggplot2::aes(fill = status),
+          width = 10, height = 10
+        ) +
+        ggplot2::scale_fill_manual(
+          values = split_colours, breaks = names(split_colours),
+          drop = FALSE
+        ) +
+        ggplot2::guides(
+          fill = ggplot2::guide_legend(
+            nrow = 1,
+            override.aes = list(colour = NA)
+          )
+        )
+    }
+
+    p <- p +
+      ggplot2::coord_equal(expand = FALSE) +
+      ggplot2::labs(
+        tag = letter, title = NULL,
+        x = if (row == "fold") "Local easting (m)" else NULL,
+        y = if (site == "Martin") "Local northing (m)" else NULL
+      ) +
+      map_theme
+
+    # The top and bottom panels use the same local coordinates.
+    # Showing x-axis numbers only on the bottom avoids duplication.
+    if (row == "blocks") {
+      p <- p + ggplot2::theme(
+        axis.text.x = ggplot2::element_blank(),
+        axis.ticks.x = ggplot2::element_blank()
+      )
+    }
+
+    p
+  }
+
+  # Explicit row-major labels: a b c / d e f
+  p_a <- make_map_panel("Martin", "blocks", "a)")
+  p_b <- make_map_panel("Lawson", "blocks", "b)")
+  p_c <- make_map_panel("Dillon", "blocks", "c)")
+  p_d <- make_map_panel("Martin", "fold",   "d)")
+  p_e <- make_map_panel("Lawson", "fold",   "e)")
+  p_f <- make_map_panel("Dillon", "fold",   "f)")
+
+  # Assemble by stand to keep upper and lower maps aligned.
+  # Narrower overall canvas and adjusted column widths reduce
+  # the large gaps caused by coordinate-preserving maps.
+  col_martin <- p_a / p_d
+  col_lawson <- p_b / p_e
+  col_dillon <- p_c / p_f
+
+  # All individual panels already use a bottom legend through map_theme.
+  # Avoid the patchwork `& theme(...)` operator, which is incompatible with
+  # some installed patchwork/ggplot2 combinations.
+  p_spatial_final <- patchwork::wrap_plots(
+    col_martin, col_lawson, col_dillon,
+    ncol = 3,
+    widths = c(1.04, 0.83, 0.96),
+    guides = "collect"
+  )
+
+  # No overall title or subtitle; the caption describes the panels.
+  save_figure(
+    p_spatial_final,
+    "Figure_S5_1_spatial_block_design",
+    kind = "supp", w = 9.3, h = 7.4
+  )
+}
+```
+
+### 13.2.2 S5.2 Training and test reference distributions
+
+```{r figure-severity, fig.width=11.5, fig.height=8}
+if (want("severity")) {
+  z <- droplevels(map_data[map_data$status %in% c("Train","Test"),])
+  z$Severity <- factor(z$Severity,levels=levels(d$Severity)) # preserve zero-count severe class
+  z$five_bin <- cut(pmin(z$Herbivory,99.999999),breaks=seq(0,100,5),
+                    include.lowest=TRUE,right=FALSE)
+  cts <- as.data.frame(table(z$Stand,z$status,z$five_bin))
+  names(cts) <- c("Stand","Split","Class","Pixels")
+  cts$bin_low <- as.numeric(sub("^\\[([0-9.]+).*$","\\1",as.character(cts$Class)))
+  p_a <- ggplot2::ggplot(cts,ggplot2::aes(bin_low,Pixels,fill=Split))+
+    ggplot2::geom_col(position="dodge",width=4.0)+
+    ggplot2::facet_wrap(~Stand,ncol=3)+
+    ggplot2::scale_fill_manual(values=c(Train="#3B7EA1",Test="#E69F00"),drop=FALSE)+
+    ggplot2::scale_x_continuous(breaks=seq(0,100,20),limits=c(-1,101))+
+    ggplot2::labs(x="Reference herbivory (%), 5%-wide bins",y="Number of pixels")
+  tab_class <- as.data.frame(table(z$Stand,z$status,z$Severity))
+  names(tab_class) <- c("Stand","Split","Severity","Pixels")
+  tab_class <- tab_class |>
+    dplyr::group_by(Stand,Split) |>
+    dplyr::mutate(percentage=100*Pixels/sum(Pixels)) |>
+    dplyr::ungroup()
+  p_b <- ggplot2::ggplot(tab_class,ggplot2::aes(Split,percentage,fill=Severity))+
+    ggplot2::geom_col(width=.55,colour="white",linewidth=.2)+
+    ggplot2::facet_wrap(~Stand,ncol=3)+
+    ggplot2::scale_fill_manual(values=c("#2C8FB7","#E0AD41","#D36B47","#8C5CA8"),
+      labels=c("Low (<25%)","Medium (25-<50%)","High (50-<75%)","Severe (>=75%)"),
+      drop=FALSE)+
+    ggplot2::scale_y_continuous(limits=c(0,100),breaks=seq(0,100,25))+
+    ggplot2::labs(x=NULL,y="Pixels in severity class (%)")
+  p <- (p_a / p_b)+patchwork::plot_annotation(tag_levels="a",tag_suffix=")")+
+    patchwork::plot_layout(heights=c(1.2,1))
+  save_figure(p,"Figure_S5_2_training_test_herbivory","supp",11.5,8)
+}
+```
+
+### 13.2.3 S5.3 Exclusion-buffer sensitivity
+
+```{r figure-buffer, fig.width=11.5, fig.height=5.6, message=FALSE, warning=FALSE}
+# Final buffer-sensitivity figure, using stored validation summaries.
+
+if (want("buffer") && nrow(buffer_summary) > 0L) {
+
+  if (!exists("buffer_summary") || !is.data.frame(buffer_summary) ||
+      nrow(buffer_summary) == 0L) {
+    input_csv <- file.path(TAB_DIR, "S10c_buffer_sensitivity_summary.csv")
+    if (!file.exists(input_csv)) {
+      stop("Buffer results unavailable. Run the buffer-sensitivity analysis ",
+           "or restore: ", input_csv)
+    }
+    buffer_summary <- utils::read.csv(input_csv, stringsAsFactors = FALSE)
+  }
+
+  needed <- c("Design", "within_R2", "coverage")
+  missing <- setdiff(needed, names(buffer_summary))
+  if (length(missing)) stop("Missing columns: ", paste(missing, collapse = ", "))
+
+  design_order <- c(
+    "Stand-specific 30/30/60 m",
+    paste0("Uniform ", c(0, 30, 50, 60, 80), " m")
+  )
+  idx <- match(design_order, as.character(buffer_summary$Design))
+  if (anyNA(idx)) stop("Missing designs: ",
+                       paste(design_order[is.na(idx)], collapse = ", "))
+
+  b <- buffer_summary[idx, , drop = FALSE]
+  b$index <- seq_len(nrow(b))
+  b$within_R2 <- suppressWarnings(as.numeric(b$within_R2))
+  b$coverage <- suppressWarnings(as.numeric(b$coverage))
+  if (any(!is.finite(b$coverage) | b$coverage < 0 | b$coverage > 100)) {
+    stop("Coverage must contain valid percentages between 0 and 100.")
+  }
+  # No assessed pixels at 80 m: R² is undefined, not zero.
+  b$within_R2[!is.finite(b$within_R2) | b$coverage == 0] <- NA_real_
+
+  blue <- "#1766A5"
+  orange <- "#D45D00"
+  # Dual-axis mapping for presentation only: 100% -> 0.32 on left axis.
+  percent_scale <- 0.32
+  b$coverage_display <- b$coverage * percent_scale / 100
+
+  # Only uniform buffers form an ordered sequence. The stand-specific
+  # design is shown separately, without suggesting it is on that curve.
+  uniform <- b[b$index >= 2, , drop = FALSE]
+
+  p_buffer_final <- ggplot2::ggplot() +
+    ggplot2::geom_hline(yintercept = 0, colour = "#777777", linewidth = 0.45) +
+    ggplot2::geom_vline(xintercept = 1.5, linetype = "dotted",
+                        colour = "#B8B8B8", linewidth = 0.4) +
+    ggplot2::geom_line(
+      data = uniform,
+      ggplot2::aes(x = index, y = within_R2,
+                   colour = "Within-stand R²", group = 1),
+      linewidth = 0.95, na.rm = TRUE
+    ) +
+    ggplot2::geom_line(
+      data = uniform,
+      ggplot2::aes(x = index, y = coverage_display,
+                   colour = "Pixels assessed (%)", group = 1),
+      linewidth = 0.95, na.rm = TRUE
+    ) +
+    ggplot2::geom_point(
+      data = b,
+      ggplot2::aes(x = index, y = within_R2, colour = "Within-stand R²"),
+      size = 3.1, na.rm = TRUE
+    ) +
+    ggplot2::geom_point(
+      data = b,
+      ggplot2::aes(x = index, y = coverage_display,
+                   colour = "Pixels assessed (%)"),
+      size = 3.1, na.rm = TRUE
+    ) +
+    ggplot2::scale_x_continuous(
+      breaks = seq_along(design_order),
+      labels = c("Stand-specific\n30/30/60 m",
+                 paste0("Uniform ", c(0, 30, 50, 60, 80), " m")),
+      limits = c(0.75, 6.25), expand = ggplot2::expansion(mult = 0)
+    ) +
+    ggplot2::scale_y_continuous(
+      name = expression("Within-stand " * R^2),
+      limits = c(-0.055, 0.355),
+      breaks = seq(-0.05, 0.30, 0.05),
+      labels = function(v) sprintf("%.2f", v),
+      sec.axis = ggplot2::sec_axis(
+        ~ . * 100 / percent_scale,
+        name = "Pixels assessed (%)",
+        breaks = seq(0, 100, 20),
+        labels = function(v) paste0(round(v), "%")
+      )
+    ) +
+    ggplot2::scale_colour_manual(
+      name = NULL,
+      values = c("Within-stand R²" = blue,
+                 "Pixels assessed (%)" = orange),
+      breaks = c("Within-stand R²", "Pixels assessed (%)")
+    ) +
+    ggplot2::labs(x = "Spatial exclusion-buffer design") +
+    publication_theme() +
+    ggplot2::guides(colour = ggplot2::guide_legend(
+      override.aes = list(linewidth = 1.1, size = 3)
+    )) +
+    ggplot2::theme(
+      axis.text.x = ggplot2::element_text(angle = 34, hjust = 1,
+                                           vjust = 1, size = 10),
+      axis.title.x = ggplot2::element_text(size = 11,
+                                           margin = ggplot2::margin(t = 10)),
+      axis.title.y.left = ggplot2::element_text(colour = blue, size = 11),
+      axis.text.y.left = ggplot2::element_text(colour = blue),
+      axis.title.y.right = ggplot2::element_text(colour = orange, size = 11),
+      axis.text.y.right = ggplot2::element_text(colour = orange),
+      legend.position = "top",
+      legend.direction = "horizontal",
+      legend.text = ggplot2::element_text(size = 10.5),
+      legend.background = ggplot2::element_blank(),
+      legend.key = ggplot2::element_blank(),
+      panel.grid.minor = ggplot2::element_blank(),
+      plot.margin = ggplot2::margin(9, 18, 9, 12)
+    )
+
+  # Existing helper saves both 600-dpi PNG and vector PDF.
+  save_figure(p_buffer_final, "Figure_S5_3_buffer_sensitivity",
+              kind = "supp", w = 11.5, h = 5.6)
+}
+```
+
+### 13.2.4 S5.4 Predictor correlations
+
+```{r figure-correlations, fig.width=7.6, fig.height=6.8}
+if (want("correlations") || identical(params$figure,"all")) {
+  corr_long <- as.data.frame(as.table(corr_matrix))
+  names(corr_long) <- c("Var1","Var2","r")
+  corr_long$Var1 <- factor(corr_long$Var1, levels=FUSED)
+  corr_long$Var2 <- factor(corr_long$Var2, levels=FUSED)
+  corr_long$i <- match(corr_long$Var1, FUSED)
+  corr_long$j <- match(corr_long$Var2, FUSED)
+  corr_long <- corr_long[corr_long$i >= corr_long$j, , drop=FALSE]
+  corr_long$Var2 <- factor(corr_long$Var2, levels=rev(FUSED))
+
+  p <- ggplot2::ggplot(corr_long,ggplot2::aes(Var1,Var2,fill=r))+
+    ggplot2::geom_tile(colour="white",linewidth=.30)+
+    ggplot2::geom_text(ggplot2::aes(label=sprintf("%.2f",r)),size=2.7)+
+    ggplot2::scale_fill_gradient2(low="#3268A8",mid="white",high="#CC6742",
+      midpoint=0,limits=c(-1,1),breaks=c(-1,-0.5,0,0.5,1),name="Pearson r")+
+    ggplot2::coord_fixed()+ggplot2::labs(x=NULL,y=NULL)+
+    ggplot2::theme(axis.text.x=ggplot2::element_text(angle=60,hjust=1,vjust=1),
+                   panel.grid=ggplot2::element_blank(),
+                   axis.ticks=ggplot2::element_blank())
+  save_figure(p,"Figure_S5_4_within_stand_predictor_correlations",
+              "supp",7.6,6.8)
+}
+```
+
+### 13.2.5 S5.5 Observed versus predicted test pixels
+
+```{r figure-scatter, fig.width=6.4, fig.height=5.4}
+if (want("scatter")) {
+  z <- pred_final[pred_final$Sensor=="Fusion" & pred_final$seed==PRIMARY_SEED,]
+  p <- ggplot2::ggplot(z,ggplot2::aes(predicted_absolute,observed,colour=Stand))+
+    ggplot2::geom_abline(slope=1,intercept=0,linetype="dashed",colour="#555555")+
+    ggplot2::geom_point(alpha=.65,size=1.4)+
+    ggplot2::coord_equal(xlim=c(0,100),ylim=c(0,100))+
+    ggplot2::scale_colour_manual(values=STAND_COL)+
+    ggplot2::labs(x="Predicted herbivory (%)",y="UAV LiDAR-derived reference (%)")
+  save_figure(p,"Figure_S5_5_observed_vs_predicted","supp",6.4,5.4)
+}
+```
+
+### 13.2.6 S5.6 Accumulated local effects (ALE)
+
+```{r figure-ale, fig.width=11, fig.height=4.3}
+if (want("ale") && nrow(ale_summary) > 0L) {
+  labels <- c(GNDVI="a) GNDVI", VV_dB="b) VV backscatter (dB)", MSI="c) MSI")
+  order <- unname(labels[c("GNDVI","VV_dB","MSI")])
+  z <- ale_curves; s <- ale_summary
+  z$Panel <- factor(labels[z$Variable], levels=order)
+  s$Panel <- factor(labels[s$Variable], levels=order)
+  p <- ggplot2::ggplot() +
+    ggplot2::geom_hline(yintercept=0, linetype="dashed", colour="grey55",linewidth=.35) +
+    ggplot2::geom_line(data=z, ggplot2::aes(x=x, y=ALE_pp, group=curve_id),
+                       colour="grey55",alpha=.14,linewidth=.3) +
+    ggplot2::geom_ribbon(data=s, ggplot2::aes(x=x,ymin=q25,ymax=q75),
+                         fill="#B8D4E8",alpha=.55) +
+    ggplot2::geom_line(data=s, ggplot2::aes(x=x,y=median),colour="#195A86",linewidth=1.1) +
+    ggplot2::facet_wrap(~Panel,nrow=1,scales="free_x") +
+    ggplot2::labs(x="Predictor deviation from training-fold stand mean (original units)",
+                  y="ALE of predicted herbivory deviation (percentage points)") +
+    publication_theme() +
+    ggplot2::theme(strip.text=ggplot2::element_text(face="bold",size=11))
+  save_figure(p,"Figure_S5_6_ALE_fused_XGBoost","supp",11,4.3)
+}
+```
+
+### 13.2.7 S5.7 Top-20% within-stand prioritisation
+
+```{r figure-ranking, fig.width=7.2, fig.height=4.2}
+if (want("ranking")) {
+  z <- tab_stand_results
+  p <- ggplot2::ggplot(z,ggplot2::aes(Stand,top20_pct_mean,colour=Stand))+
+    ggplot2::geom_hline(yintercept=20,linetype="dashed",colour="#555555",linewidth=.5)+
+    ggplot2::geom_errorbar(ggplot2::aes(ymin=top20_pct_mean-top20_pct_sd,
+                ymax=top20_pct_mean+top20_pct_sd),width=.13,linewidth=.6)+
+    ggplot2::geom_point(size=3)+ggplot2::scale_colour_manual(values=STAND_COL,guide="none")+
+    ggplot2::labs(x=NULL,y="Top-20% overlap with UAV LiDAR-derived reference (%)")+
+    ggplot2::coord_cartesian(ylim=c(0,max(55,z$top20_pct_mean+z$top20_pct_sd)))
+  save_figure(p,"Figure_S5_7_top20_prioritisation","supp",7.2,4.2)
+}
+```
+
+### 13.2.8 S5.8 Reference and residual Moran’s I
+
+```{r figure-residual, fig.width=7.3, fig.height=4}
+if (want("residual")) {
+  z <- tidyr::pivot_longer(moran,c("I_response","I_residual"),names_to="Quantity",values_to="I")
+  z$Quantity <- factor(z$Quantity,levels=c("I_response","I_residual"),
+                       labels=c("Reference response","Out-of-fold residual"))
+  p <- ggplot2::ggplot(z,ggplot2::aes(Stand,I,fill=Quantity))+
+    ggplot2::geom_col(position=ggplot2::position_dodge(width=.7),width=.6)+
+    ggplot2::scale_fill_manual(values=c("Reference response"="#A8A8A8",
+                                        "Out-of-fold residual"="#0072B2"))+
+    ggplot2::labs(x=NULL,y="Moran's I")
+  save_figure(p,"Figure_S5_8_moran_reference_residual","supp",7.3,4)
+}
+```
+
+## 13.3 Optional diagnostics (not numbered supplementary figures)
+
+### 13.3.1 Stand distributions
+
+```{r figure-standmap, fig.width=10.5, fig.height=4.2}
+if (want("standmap")) {
+  p1 <- ggplot2::ggplot(d,ggplot2::aes(Herbivory,fill=Stand)) +
+    ggplot2::geom_histogram(binwidth=5,boundary=0,colour="white",linewidth=.25) +
+    ggplot2::facet_wrap(~Stand,ncol=3) +
+    ggplot2::scale_fill_manual(values=STAND_COL,guide="none") +
+    ggplot2::scale_x_continuous(breaks=seq(0,100,20),limits=c(0,100)) +
+    ggplot2::labs(x="UAV LiDAR-derived herbivory (%)",y="Number of 10 m pixels")
+  p2 <- ggplot2::ggplot(d,ggplot2::aes(Stand,Herbivory,fill=Stand)) +
+    ggplot2::geom_boxplot(width=.56,outlier.alpha=.3,linewidth=.4) +
+    ggplot2::scale_fill_manual(values=STAND_COL,guide="none") +
+    ggplot2::labs(x=NULL,y="Herbivory (%)")
+  save_figure(patchwork::wrap_plots(p1,p2,ncol=1,heights=c(1.4,1)),
+              "D01_stand_herbivory_distributions","diagnostic",10,6.6)
+}
+```
+
+### 13.3.2 Empirical semivariance
+
+```{r figure-spatial-dependence, fig.width=8.8, fig.height=4.8}
+if (want("dependence") || identical(params$figure,"all")) {
+  cutoff_tab <- tab_variogram |>
+    dplyr::group_by(Stand) |>
+    dplyr::arrange(lag_m,.by_group=TRUE) |>
+    dplyr::summarise(
+      cutoff_semivariance = 0.95 * max(semivariance, na.rm=TRUE),
+      cutoff_lag = lag_m[which.max(semivariance >= 0.95 * max(semivariance, na.rm=TRUE))],
+      .groups = "drop"
+    )
+  cutoff_tab <- dplyr::left_join(cutoff_tab,
+    tab_variogram |> dplyr::select(Stand,lag_m,semivariance),
+    by = c("Stand", "cutoff_lag" = "lag_m")) |>
+    dplyr::rename(cutoff_y = semivariance)
+
+  p <- ggplot2::ggplot(tab_variogram,ggplot2::aes(lag_m,semivariance,colour=Stand))+
+    ggplot2::geom_line(linewidth=.85)+
+    ggplot2::geom_point(size=2.0)+
+    ggplot2::geom_segment(data=cutoff_tab,
+      ggplot2::aes(x=cutoff_lag,xend=cutoff_lag,y=0,yend=cutoff_y,colour=Stand),
+      linewidth=.55,linetype="dotted",show.legend=FALSE)+
+    ggplot2::geom_segment(data=cutoff_tab,
+      ggplot2::aes(x=0,xend=cutoff_lag,y=cutoff_y,yend=cutoff_y,colour=Stand),
+      linewidth=.55,linetype="dotted",show.legend=FALSE)+
+    ggplot2::scale_colour_manual(values=STAND_COL)+
+    ggplot2::expand_limits(x=0,y=0)+
+    ggplot2::labs(x="Lag distance (m)",y="Semivariance of within-stand reference")
+  save_figure(p,"D02_empirical_semivariance","diagnostic",8.8,4.8)
+}
+```
+
+### 13.3.3 Independent-stand transfer comparison
+
+```{r figure-transfer, fig.width=7.4, fig.height=4.2}
+if (want("transfer")) {
+  z <- tidyr::pivot_longer(transfers,c("RMSE","Baseline_RMSE"),
+                           names_to="Model",values_to="Value")
+  z$Model <- factor(z$Model,levels=c("RMSE","Baseline_RMSE"),
+                    labels=c("Model","Training-global-mean baseline"))
+  p <- ggplot2::ggplot(z,ggplot2::aes(Withheld,Value,fill=Model))+
+    ggplot2::geom_col(position=ggplot2::position_dodge(width=.68),width=.6)+
+    ggplot2::scale_fill_manual(values=c(Model="#D55E00",
+                          `Training-global-mean baseline`="#999999"))+
+    ggplot2::labs(x="Entire stand withheld",y="RMSE (%)")
+  save_figure(p,"D03_leave_one_stand_out_transfer","diagnostic",7.4,4.2)
+}
+```
+
+# 14. Output manifest and interpretation
+
+The numbered supplementary figures are the eight figures `S5.1` to `S5.8`.
+The data tables retain stable analysis identifiers for compatibility with
+previous results; they do not indicate supplementary-figure order.
+
+
+```{r outputs-list, results="asis"}
+all_files <- list.files(OUTPUT_DIR,recursive=TRUE,full.names=TRUE)
+all_files <- all_files[file.info(all_files)$isdir==FALSE]
+manifest <- data.frame(File=sub(paste0("^",OUTPUT_DIR,"/"),"",all_files),
+                       Kilobytes=round(file.info(all_files)$size/1024,1))
+utils::write.csv(manifest,file.path(OUTPUT_DIR,"output_manifest.csv"),row.names=FALSE)
+cat(knitr::kable(manifest,caption="Files generated by this run"),sep="\n")
+cat("\nElapsed minutes: ",round(as.numeric(difftime(Sys.time(),START_TIME,units="mins")),1),"\n")
+```
+
+## 14.1 Revised code for 13.2.1 S5.1 Spatial blocks and representative train/test split (Additional)
+```{r figure-blocks, fig.width=9.6, fig.height=7.6, message=FALSE, warning=FALSE}
+# Main Methods figure: stand-specific spatial blocks and a representative
+# spatially buffered outer fold. Requires the existing map_data object.
+# Distinct legends and colour schemes address Vega's symbology concern.
+
+if (want("blocks")) {
+  if (!exists("map_data") || !is.data.frame(map_data)) {
+    stop("map_data is unavailable; run spatial-primary-map-data or restore analysis_state.rds.")
+  }
+  required <- c("Stand", "x", "y", "block_local", "status")
+  missing <- setdiff(required, names(map_data))
+  if (length(missing)) stop("map_data is missing: ", paste(missing, collapse = ", "))
+
+  # Copy mapping columns. The original modelling data and cached map_data
+  # remain untouched, including in figures-only mode.
+  map_plot <- map_data[, required, drop = FALSE]
+  sites <- c("Martin", "Lawson", "Dillon")
+  map_plot$Stand <- factor(as.character(map_plot$Stand), levels = sites)
+  map_plot$block_local <- factor(as.character(map_plot$block_local),
+                                 levels = as.character(1:6))
+  allocations <- c("Train", "Test", "Excluded by buffer")
+  map_plot$status <- factor(as.character(map_plot$status), levels = allocations)
+  if (anyNA(map_plot) || !all(is.finite(map_plot$x) & is.finite(map_plot$y))) {
+    stop("Non-finite coordinates or missing Stand/block/status data in map_data.")
+  }
+
+  # Six distinguishable muted colours for spatial BLOCKS only.
+  # Do not use grey here: grey indicates buffer exclusion in panels d-f.
+  block_colours <- c(
+  "1" = "#7892A5",
+  "2" = "#8EADA4",
+  "3" = "#C1A47F",
+  "4" = "#B39BAB",
+  "5" = "#C99A8B",
+  "6" = "#A0A5BD"
+)
+
+allocation_colours <- c(
+  "Train" = "#628DA2",
+  "Test" = "#C6A15A",
+  "Excluded by buffer" = "#BEC1C3"
+)
+
+  # Position the block number on an observed pixel nearest its centroid.
+  label_groups <- split(map_plot,
+                        interaction(map_plot$Stand, map_plot$block_local,
+                                    drop = TRUE))
+  block_labels <- do.call(rbind, lapply(label_groups, function(z) {
+    centre_x <- mean(z$x)
+    centre_y <- mean(z$y)
+    z[which.min((z$x - centre_x)^2 + (z$y - centre_y)^2), , drop = FALSE]
+  }))
+
+  map_theme <- ggplot2::theme_classic(base_size = 9) +
+    ggplot2::theme(
+      panel.grid = ggplot2::element_blank(),
+      axis.text = ggplot2::element_text(size = 8, colour = "#303030"),
+      axis.title = ggplot2::element_text(size = 9),
+      plot.title = ggplot2::element_text(size = 10, face = "bold", hjust = 0.5),
+      axis.ticks.length = grid::unit(1.3, "mm"),
+      plot.tag = ggplot2::element_text(face = "bold", size = 14,
+                                      colour = "#161616"),
+      plot.tag.position = c(0.012, 0.99),
+      plot.margin = ggplot2::margin(5, 4, 4, 4),
+      legend.position = "bottom",
+      legend.box = "vertical",
+      legend.title = ggplot2::element_text(face = "bold", size = 9),
+      legend.text = ggplot2::element_text(size = 8.5),
+      legend.key.height = grid::unit(3.4, "mm"),
+      legend.key.width = grid::unit(4.4, "mm"),
+      legend.spacing.y = grid::unit(1.2, "mm")
+    )
+
+  make_map_panel <- function(site, panel_type, panel_tag) {
+    z <- map_plot[map_plot$Stand == site, , drop = FALSE]
+    p <- ggplot2::ggplot(z, ggplot2::aes(x = x, y = y))
+
+    if (identical(panel_type, "blocks")) {
+      labels_here <- block_labels[block_labels$Stand == site, , drop = FALSE]
+      p <- p +
+        ggplot2::geom_tile(ggplot2::aes(fill = block_local),
+                           width = 10, height = 10) +
+        ggplot2::geom_label(
+          data = labels_here, ggplot2::aes(label = block_local),
+          fill = "white", colour = "#202020", fontface = "bold",
+          size = 3, label.size = 0,
+          label.padding = grid::unit(0.10, "lines"), show.legend = FALSE
+        ) +
+        ggplot2::scale_fill_manual(
+          name = "Spatial block (a–c)", values = block_colours,
+          breaks = names(block_colours), drop = FALSE,
+          guide = ggplot2::guide_legend(nrow = 1, byrow = TRUE, order = 1)
+        )
+    } else {
+      p <- p +
+        ggplot2::geom_tile(ggplot2::aes(fill = status),
+                           width = 10, height = 10) +
+        ggplot2::scale_fill_manual(
+          name = "Pixel allocation (d–f)", values = allocation_colours,
+          breaks = names(allocation_colours), drop = FALSE,
+          guide = ggplot2::guide_legend(nrow = 1, byrow = TRUE, order = 2)
+        )
+    }
+
+    p <- p +
+      ggplot2::coord_equal(expand = FALSE) +
+      ggplot2::labs(
+        tag = panel_tag,
+        title = if (identical(panel_type, "blocks")) site else NULL,
+        x = if (identical(panel_type, "fold")) "Local easting (m)" else NULL,
+        y = if (identical(site, "Martin")) "Local northing (m)" else NULL
+      ) +
+      map_theme
+
+    if (identical(panel_type, "blocks")) {
+      p <- p + ggplot2::theme(
+        axis.text.x = ggplot2::element_blank(),
+        axis.ticks.x = ggplot2::element_blank()
+      )
+    }
+    p
+  }
+
+  # Row-major panel tags: a b c (block identity), d e f (pixel allocation).
+  p_a <- make_map_panel("Martin", "blocks", "a)")
+  p_b <- make_map_panel("Lawson", "blocks", "b)")
+  p_c <- make_map_panel("Dillon", "blocks", "c)")
+  p_d <- make_map_panel("Martin", "fold", "d)")
+  p_e <- make_map_panel("Lawson", "fold", "e)")
+  p_f <- make_map_panel("Dillon", "fold", "f)")
+
+  # Each stand forms one aligned column. Collect the TWO named legend types
+  # at the bottom: 'Spatial block (a–c)' and 'Pixel allocation (d–f)'.
+  p_spatial_final <- patchwork::wrap_plots(
+    p_a / p_d, p_b / p_e, p_c / p_f,
+    ncol = 3, widths = c(1.04, 0.83, 0.96), guides = "collect"
+  )
+
+  # Export to manuscript_figures, not supplementary_figures.
+  # The manuscript editor controls the final Figure number and placement.
+  save_figure(p_spatial_final, "Main_spatial_block_validation_design",
+              kind = "main", w = 9.6, h = 7.6)
+}
+```
+
+
+## 14.2. Random partitioning of 80:20
+
+```{r random-80-20-validation}
+if (!FIGURES_ONLY) {
+
+  # Same fused predictors and selected algorithm as spatial validation
+  predictors <- SENSORS[["Fusion"]]
+  algorithm  <- FINAL_ALGORITHM
+
+  random_results <- vector("list", length(PARTITION_SEEDS))
+  random_predictions <- vector("list", length(PARTITION_SEEDS))
+
+  for (k in seq_along(PARTITION_SEEDS)) {
+
+    seed <- PARTITION_SEEDS[k]
+    set.seed(seed)
+
+    # 1. Random 80:20 split, approximately stratified by
+    #    stand and 5-percentage-point herbivory intervals
+    herb_bin <- cut(
+      y,
+      breaks = seq(0, 105, by = 5),
+      include.lowest = TRUE,
+      right = FALSE
+    )
+
+    strata <- interaction(d$Stand, herb_bin, drop = TRUE)
+    groups <- split(seq_len(nrow(d)), strata)
+
+    test <- sort(unlist(lapply(groups, function(ids) {
+      n <- length(ids)
+      if (n < 2L) return(integer(0))
+      sample(ids, min(n - 1L, round(0.20 * n)))
+    }), use.names = FALSE))
+
+    train <- setdiff(seq_len(nrow(d)), test)
+
+    stopifnot(length(train) > 0, length(test) > 0)
+    stopifnot(all(STANDS %in% d$Stand[train]))
+
+    # 2. Create spatially buffered INNER folds using
+    #    only the random outer training observations
+    blocks <- make_blocks(seed)
+
+    set.seed(seed + 100L)
+    inner_id <- rep(NA_integer_, nrow(d))
+
+    for (s in STANDS) {
+      b <- sample(unique(blocks[train[d$Stand[train] == s]]))
+      assignment <- rep(seq_len(N_INNER), length.out = length(b))
+
+      for (j in seq_along(b)) {
+        inner_id[train[blocks[train] == b[j]]] <- assignment[j]
+      }
+    }
+
+    inner <- lapply(seq_len(N_INNER), function(j) {
+
+      te <- train[inner_id[train] == j]
+      tr <- exclude_buffer(te, setdiff(train, te), BUFFER)
+
+      list(
+        train = tr,
+        test = te,
+        usable = length(te) >= 10L &&
+          feasible(tr, blocks, STANDS,
+                   MIN_INNER_PX, MIN_INNER_BLOCKS)
+      )
+    })
+
+    n_usable <- sum(vapply(inner, function(z) z$usable,
+                           logical(1)))
+
+    if (n_usable < 2L) {
+      stop("Insufficient valid inner folds for seed ", seed)
+    }
+
+    P <- list(
+      train = train,
+      test = test,
+      inner = inner,
+      blocks = blocks,
+      fold = 1L,
+      usable = TRUE,
+      model_seed = as.integer(seed) * 1000L + 1L
+    )
+
+    # 3. Same nested tuning as spatial validation
+    offset <- match("Fusion", names(SENSORS)) * 100L +
+      match(algorithm, ALGORITHMS) * 10000L
+
+    tuned <- tune_model(
+      algorithm, predictors, P,
+      seed_offset = offset
+    )
+
+    # 4. Same training-only preprocessing and model fitting
+    pp <- prep_fold(train, test, predictors)
+
+    predicted_anomaly <- fit_predict(
+      algorithm,
+      tuned$cfg,
+      pp$xtr, pp$ytr, pp$xte,
+      P$model_seed + offset + 999L
+    )
+
+    predicted_absolute <- predicted_anomaly + pp$stand_mean
+
+    if (!all(is.finite(predicted_absolute))) {
+      stop("Non-finite predictions for seed ", seed)
+    }
+
+    # 5. Calculate metrics on the ABSOLUTE response scale
+    metrics <- score(y[test], predicted_absolute)
+
+    random_results[[k]] <- data.frame(
+      seed = seed,
+      Algorithm = algorithm,
+      n_train = length(train),
+      n_test = length(test),
+      n_inner_folds = n_usable,
+      absolute_R2 = unname(metrics["R2"]),
+      RMSE = unname(metrics["RMSE"]),
+      MAE = unname(metrics["MAE"]),
+      Bias = unname(metrics["Bias"])
+    )
+
+    random_predictions[[k]] <- data.frame(
+      seed = seed,
+      row_id = test,
+      Stand = d$Stand[test],
+      observed = y[test],
+      predicted_absolute = predicted_absolute
+    )
+  }
+
+  # 6. Combine results across all ten partitions
+  random_validation <- dplyr::bind_rows(random_results)
+  random_oos_predictions <- dplyr::bind_rows(random_predictions)
+
+  random_summary <- data.frame(
+    Algorithm = algorithm,
+    partitions = nrow(random_validation),
+    mean_R2 = mean(random_validation$absolute_R2),
+    sd_R2 = sd(random_validation$absolute_R2),
+    mean_RMSE = mean(random_validation$RMSE),
+    sd_RMSE = sd(random_validation$RMSE),
+    mean_MAE = mean(random_validation$MAE),
+    sd_MAE = sd(random_validation$MAE)
+  )
+
+  # 7. Export results to existing output directory
+  save_table(random_validation, "S_random_80_20_by_seed")
+  save_table(random_summary, "S_random_80_20_summary")
+  save_table(random_oos_predictions,
+             "S_random_80_20_predictions")
+
+  print(knitr::kable(random_validation, digits = 3))
+  print(knitr::kable(random_summary, digits = 3))
+}
+```
+
+
+
+
+
+
+
