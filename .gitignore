@@ -1,24 +1,104 @@
-# Ignore LiDAR point cloud files
+# ============================================================
+# Tree2Landscape-Herbivory
+# Git ignore configuration
+# ============================================================
+
+# ------------------------------------------------------------
+# 1. Research files under embargo until manuscript acceptance
+# ------------------------------------------------------------
+
+# LiDAR point cloud files
 *.las
 *.LAS
 *.laz
 *.LAZ
 
-# Ignore temporary/system files
-.DS_Store
-Thumbs.db
-*.tmp
-*.bak
+# Raster and satellite imagery
+*.tif
+*.TIF
+*.tiff
+*.TIFF
 
-# Ignore R temporary files
+# Research datasets
+*.csv
+*.CSV
+
+# R Markdown scripts
+*.Rmd
+*.rmd
+*.RMD
+
+# ------------------------------------------------------------
+# 2. Raster auxiliary and supporting files
+# ------------------------------------------------------------
+
+*.aux.xml
+*.ovr
+*.tfw
+*.tif.xml
+*.tiff.xml
+
+# ------------------------------------------------------------
+# 3. R and RStudio temporary files
+# ------------------------------------------------------------
+
 .Rhistory
 .RData
+.Ruserdata
 .Rproj.user/
+.Renviron
+.Rcache/
+*_cache/
+*_files/
 
-# Ignore Python cache
+# ------------------------------------------------------------
+# 4. Python temporary and cache files
+# ------------------------------------------------------------
+
 __pycache__/
 *.pyc
+*.pyo
+.ipynb_checkpoints/
+.venv/
+venv/
 
-# Ignore ArcGIS/QGIS lock files
+# ------------------------------------------------------------
+# 5. ArcGIS and QGIS temporary files
+# ------------------------------------------------------------
+
 *.lock
 *.sr.lock
+*.gdb-lock
+*.qgs~
+*.qgz~
+
+# ------------------------------------------------------------
+# 6. Operating system and temporary files
+# ------------------------------------------------------------
+
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak
+*.temp
+*.swp
+*~
+
+# ------------------------------------------------------------
+# 7. Sensitive configuration and credential files
+# ------------------------------------------------------------
+
+.env
+.env.*
+*.pem
+*.key
+
+# ------------------------------------------------------------
+# 8. Retain repository documentation and folder placeholders
+# ------------------------------------------------------------
+
+!README.md
+!LICENSE
+!.gitignore
+!.gitkeep
